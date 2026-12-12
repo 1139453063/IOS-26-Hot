@@ -230,12 +230,15 @@ for name, o in (("extents", 192), ("catalog", 272), ("attributes", 352)):
     depth, root, leafs, fln, lln, nsz = struct.unpack(">HIIIIH", nd[14:34])
     print(f"{name}: logical={logical} blocks={total} extent0=({start},{count}) "
           f"kind={kind} height={height} nrec={nrec} nodeSize={nsz} depth={depth} leaves={leafs}")
-    if kind != 1 or nsz != bs:
+    # 8 KiB nodes on a 4 KiB-block volume are normal for a big catalog, so only
+    # require a legal HFS+ node size: power of two, 4..32 KiB, block aligned.
+    legal = 4096 <= nsz <= 32768 and nsz % bs == 0 and nsz & (nsz - 1) == 0
+    if kind != 1 or not legal:
         print(f"  raw@block {start}: {nd[:32].hex()}")
     if kind != 1:
         bad.append(f"{name} B-tree header node kind {kind} != 1")
-    if nsz != bs:
-        bad.append(f"{name} node size {nsz} != block size {bs}")
+    if not legal:
+        bad.append(f"{name} node size {nsz} is not a legal HFS+ node size for block size {bs}")
 
 if bad:
     for b in bad:
