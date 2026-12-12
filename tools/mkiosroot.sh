@@ -227,9 +227,11 @@ for name, o in (("extents", 192), ("catalog", 272), ("attributes", 352)):
         continue
     nd = rd(start * bs, 512)
     flink, blink, kind, height, nrec = struct.unpack(">IIBBH", nd[0:12])
-    depth, root, leafs, fln, lln, nsz = struct.unpack(">HIIIIH", nd[14:32])
+    depth, root, leafs, fln, lln, nsz = struct.unpack(">HIIIIH", nd[14:34])
     print(f"{name}: logical={logical} blocks={total} extent0=({start},{count}) "
           f"kind={kind} height={height} nrec={nrec} nodeSize={nsz} depth={depth} leaves={leafs}")
+    if kind != 1 or nsz != bs:
+        print(f"  raw@block {start}: {nd[:32].hex()}")
     if kind != 1:
         bad.append(f"{name} B-tree header node kind {kind} != 1")
     if nsz != bs:
