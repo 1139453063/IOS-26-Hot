@@ -108,7 +108,7 @@ apfs_mount "$sysos" sysos
 apfs_mount "$appos" appos
 
 truncate -s "$size" "$out"
-mkfs.hfsplus -s -J -v iOSRoot "$out"
+mkfs.hfsplus -s -v iOSRoot "$out"
 mkdir "$work/root"
 sudo mount -t hfsplus -o loop,force "$out" "$work/root"
 mounts=("$work/root" "${mounts[@]}")
@@ -181,5 +181,71 @@ df -h "$work/root"
 sudo umount "$work/root"
 # Linux hfsplus decomposes some non-ASCII names (localized Shortcuts examples)
 # differently from Apple's tables; let fsck_hfs rewrite them, then verify.
-fsck.hfsplus -f -y "$out" | grep -v 'Illegal name' || true
-fsck.hfsplus -f -n "$out"
+echo "== fsck before repair =="
+fsck.hfsplus -f -n "$out" 2>&1 | grep -v 'Illegal name' | tail -25 || true
+fsck.hfsplus -f -y "$out" 2>&1 | grep -v 'Illegal name' || true
+echo "== fsck after repair =="
+fsck.hfsplus -f -n "$out" 2>&1 | tail -25
+
+# XNU's hfs_mountfs reads the extents overflow B-tree from the fork data in the
+# volume header. If those blocks hold file data instead of B-tree nodes it dies
+# with EIO ("invalid node kInd") and bsd_init never mounts root, so prove the
+# layout here rather than on the phone.
+echo "== structural check =="
+python3 - "$out" <<'PY'
+import os, struct, sys
+p = sys.argv[1]
+size = os.path.getsize(p)
+f = open(p, "rb", buffering=0)
+
+def rd(o, n):
+    f.seek(o)
+    d = f.read(n)
+    if len(d) != n:
+        sys.exit(f"short read at {o}")
+    return d
+
+d = rd(1024, 512)
+sig, ver = struct.unpack(">HH", d[0:4])
+bs, tb = struct.unpack(">II", d[40:48])
+print(f"volume: sig={sig:#06x} ver={ver} blockSize={bs} totalBlocks={tb} file={size}")
+bad = []
+if sig != 0x4858:
+    bad.append("primary volume header is not HFSX")
+if tb * bs != size:
+    bad.append(f"volume header size {tb*bs} != file size {size}")
+asig = struct.unpack(">H", rd(size - 1024, 2))[0]
+print(f"alternate volume header sig={asig:#06x}")
+if asig != 0x4858:
+    bad.append("alternate volume header missing")
+
+for name, o in (("extents", 192), ("catalog", 272), ("attributes", 352)):
+    logical, clump, total = struct.unpack(">QII", d[o:o+16])
+    start, count = struct.unpack(">II", d[o+16:o+24])
+    if not count:
+        print(f"{name}: empty fork")
+        continue
+    nd = rd(start * bs, 512)
+    flink, blink, kind, height, nrec = struct.unpack(">IIBBH", nd[0:12])
+    depth, root, leafs, fln, lln, nsz = struct.unpack(">HIIIIH", nd[14:32])
+    print(f"{name}: logical={logical} blocks={total} extent0=({start},{count}) "
+          f"kind={kind} height={height} nrec={nrec} nodeSize={nsz} depth={depth} leaves={leafs}")
+    if kind != 1:
+        bad.append(f"{name} B-tree header node kind {kind} != 1")
+    if nsz != bs:
+        bad.append(f"{name} node size {nsz} != block size {bs}")
+
+if bad:
+    for b in bad:
+        print("FAIL:", b)
+    sys.exit(1)
+print("structural check passed")
+PY
+
+echo "== read-only remount =="
+mkdir -p "$work/verify"
+sudo mount -t hfsplus -o loop,ro,force "$out" "$work/verify"
+sudo sh -c "find '$work/verify' | wc -l"
+sudo sh -c "test -f '$work/verify/usr/lib/dyld' && echo dyld-present || (echo dyld-missing; exit 1)"
+sudo umount "$work/verify"
+echo "root image verified"
