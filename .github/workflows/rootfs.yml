@@ -25,6 +25,10 @@ jobs:
             fuse3 hfsprogs rsync unzip xz-utils pigz cmake pkg-config \
             libfuse3-dev zlib1g-dev libbz2-dev libssl-dev \
             android-sdk-libsparse-utils
+          # hfsplus lives in linux-modules-extra on the runner kernel
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe hfsplus || true
+          grep -qw hfsplus /proc/filesystems || { echo "hfsplus module unavailable for $(uname -r)"; exit 1; }
           mkfs.hfsplus -h | head -2 || true
           img2simg 2>&1 | head -2 || true
 
