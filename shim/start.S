@@ -132,3 +132,12 @@ exc_common:
 	add	sp, sp, #(30 * 8)
 	ldp	x29, x30, [sp], #16
 	eret
+
+/* Runtime address of the byte just past the loaded shim image.
+ * The image is linked at 0, so plain &_end would be a link-time offset;
+ * adr resolves PC-relative at runtime. */
+	.text
+	.globl shim_image_end
+shim_image_end:
+	adr	x0, _end
+	ret

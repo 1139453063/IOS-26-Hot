@@ -8,7 +8,7 @@
 #define FB_SPLASH_BASE	0x9d000000UL	/* RMX1931 reserved-memory cont_splash_region */
 #define FB_SPLASH_SIZE	0x02400000UL
 #define FB_W		1080
-#define FB_H		2400
+#define FB_H		2340
 
 #define RED	0xffff0000U
 #define BLUE	0xff0000a0U

@@ -19,8 +19,9 @@ static int row;
 
 int con_init(uintptr_t base, uint32_t stride)
 {
-	if (base < FB_SPLASH_BASE || stride < FB_W * 4 ||
-	    base + (uint64_t)stride * FB_H > FB_SPLASH_BASE + FB_SPLASH_SIZE) {
+	/* PD1923: ABL splash base varies by firmware; accept any DDR window. */
+	if (base < 0x80000000UL || stride < FB_W * 4 || stride > 0x4000 ||
+	    (uint64_t)base + (uint64_t)stride * FB_H > 0x100000000ULL) {
 		con_fb = 0;
 		return -1;
 	}

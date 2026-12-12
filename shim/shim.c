@@ -299,7 +299,7 @@ static void readonly_viewer(int spmi_ok)
 	uint64_t t0 = ticks_now(), hz = rsr("cntfrq_el0");
 	if (!hz)
 		hz = 19200000UL;
-	const unsigned timeout_s = 25;
+	const unsigned timeout_s = 45;
 	unsigned last_rem = 999;
 	int redraw = 1;
 
@@ -334,7 +334,7 @@ static void readonly_viewer(int spmi_ok)
 			redraw = 0;
 			char hdr1[80], hdr2[80];
 			unsigned n1 = fmt_snprintf(hdr1, sizeof(hdr1),
-				"RMX1931 XNU SHIM PROBE (ZERO-WRITE)  p%u/%u  keys=%x",
+				"PD1923 SHIM PROBE (ZERO-WRITE)  p%u/%u  keys=%x",
 				cur + 1, pages, keys);
 			unsigned n2 = fmt_snprintf(hdr2, sizeof(hdr2),
 				"Fastboot in %us | VOL+/VOL-: page | PWR: exit now", rem);
@@ -359,7 +359,7 @@ static void save_before_jump(void)
 
 void shim_main(uintptr_t dtb)
 {
-	log_printf("RMX1931 SHIM probe v1 t=%lu\n", ticks_now());
+	log_printf("PD1923 SHIM probe v1 t=%lu\n", ticks_now());
 	log_cpu(dtb);
 	int spmi_ok = !spmi_init();
 	if (spmi_ok) {
@@ -433,7 +433,7 @@ void shim_main(uintptr_t dtb)
 	}
 	if (con_ok) {
 		con_clear(0xff102438);
-		con_str("RMX1931", "shim probe v1");
+		con_str("NEX3 PD1923", "shim probe v1");
 	}
 	sde_autorefresh(1);
 	if (!sde.tear_en)
@@ -443,8 +443,14 @@ void shim_main(uintptr_t dtb)
 
 	/* An XNU payload in the ramdisk means: boot it. */
 	struct loader_fb lfb = { fb, stride, FB_W, FB_H, save_before_jump };
-	if (loader_has_payload(dtb))
+	if (loader_has_payload(dtb)) {
 		wdt_arm(30);
+		if (con_ok) {
+			con_clear(0xff102038);
+			con_str("XNU payload found", "jumping");
+			delay_ms(1200);
+		}
+	}
 	const char *why = loader_boot(dtb, &lfb);
 	log_printf("loader: %s\n", why);
 

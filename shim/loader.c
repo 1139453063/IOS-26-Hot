@@ -108,11 +108,22 @@ static int magic_ok(const char *m)
 
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
+/* start.S: runtime address of the end of the loaded shim image */
+extern char *shim_image_end(void);
+
+static uintptr_t appended_payload(void)
+{
+	uintptr_t e = (uintptr_t)shim_image_end();
+	return (e + 15) & ~(uintptr_t)15;
+}
+
 int loader_has_payload(uintptr_t dtb)
 {
 	uint64_t rd_start;
-	return fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) &&
-	       magic_ok(((const struct payload_hdr *)rd_start)->magic);
+	if (fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) &&
+	    magic_ok(((const struct payload_hdr *)rd_start)->magic))
+		return 1;
+	return magic_ok(((const struct payload_hdr *)appended_payload())->magic);
 }
 
 const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
@@ -120,13 +131,21 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	uint64_t rd_start, rd_end;
 
 	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
-		return "no initrd in /chosen";
-	log_printf("loader: initrd %lx-%lx\n", rd_start, rd_end);
+	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end) ||
+	    !magic_ok(((const struct payload_hdr *)rd_start)->magic)) {
+		/* payload appended to our own kernel image (ABL pins ramdisk_size) */
+		rd_start = appended_payload();
+		rd_end = 0;
+		log_printf("loader: appended payload at %lx\n", rd_start);
+	} else {
+		log_printf("loader: initrd %lx-%lx\n", rd_start, rd_end);
+	}
 
 	const struct payload_hdr *p = (const struct payload_hdr *)rd_start;
 	if (!magic_ok(p->magic))
 		return "no SWEETXNU payload";
+	if (!rd_end)
+		rd_end = rd_start + p->adt_off + p->adt_size;
 	if ((p->version != 1 && p->version != 2) || (p->adt_off & 7) || (rd_start & 7))
 		return "bad payload header";
 
