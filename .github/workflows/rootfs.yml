@@ -47,7 +47,9 @@ jobs:
 
       - name: Fetch IPSW parts
         run: |
-          mkdir -p /mnt/work
+          sudo mkdir -p /mnt/work
+          sudo chown -R "$USER":"$USER" /mnt/work
+          df -h /mnt /
           cd /mnt/work
           curl -L --retry 5 --retry-delay 5 -o ipsw.zip \
             "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/140-25381/6ABE5EEB-511D-4DF4-AB43-FE86D0A7718A/iPhone12,3,iPhone12,5_26.5.2_23F84_Restore.ipsw"
