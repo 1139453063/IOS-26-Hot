@@ -1,0 +1,91 @@
+name: rootfs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # 22.04: hfsprogs (mkfs.hfsplus) and android-sdk-libsparse-utils are in universe,
+    # and the runner has a big /mnt volume for the 28 GiB image.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Disk before
+        run: df -h / /mnt || true
+
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fuse3 hfsprogs rsync unzip xz-utils pigz cmake pkg-config \
+            libfuse3-dev zlib1g-dev libbz2-dev libssl-dev \
+            android-sdk-libsparse-utils
+          mkfs.hfsplus -h | head -2 || true
+          img2simg 2>&1 | head -2 || true
+
+      - name: Build apfs-fuse
+        run: |
+          git clone --recursive --depth 1 https://github.com/sgan81/apfs-fuse.git /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release
+          make -C /tmp/apfs-fuse/build -j"$(nproc)"
+          sudo install -m 0755 /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/apfs-fuse
+
+      - name: Install ipsw (AEA decryption)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v3.1.761 -R blacktop/ipsw \
+            -p "ipsw_3.1.761_linux_x86_64.tar.gz" -O /tmp/ipsw.tar.gz
+          mkdir -p /tmp/ipswbin && tar xzf /tmp/ipsw.tar.gz -C /tmp/ipswbin
+          sudo install -m 0755 /tmp/ipswbin/ipsw /usr/local/bin/ipsw
+          ipsw version
+
+      - name: Fetch IPSW parts
+        run: |
+          mkdir -p /mnt/work
+          cd /mnt/work
+          curl -L --retry 5 --retry-delay 5 -o ipsw.zip \
+            "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/140-25381/6ABE5EEB-511D-4DF4-AB43-FE86D0A7718A/iPhone12,3,iPhone12,5_26.5.2_23F84_Restore.ipsw"
+          unzip -o -q ipsw.zip "BuildManifest.plist" "*.dmg" "*.dmg.aea"
+          rm -f ipsw.zip
+          ls -l
+          df -h /mnt
+
+      - name: Build 24 GiB HFSX root
+        run: |
+          sudo chmod 666 /dev/fuse
+          cd /mnt/work
+          sudo bash "$GITHUB_WORKSPACE/tools/mkiosroot.sh" \
+            094-55352-108.dmg.aea 094-55541-109.dmg.aea 094-54871-112.dmg \
+            /mnt/work/ios26-root.img 24G
+          ls -l /mnt/work
+          df -h /mnt
+
+      - name: Sparse, compress, split
+        run: |
+          cd /mnt/work
+          rm -f *.dmg *.dmg.aea BuildManifest.plist
+          img2simg ios26-root.img ios26-root.simg
+          rm -f ios26-root.img
+          pigz -1 -p "$(nproc)" ios26-root.simg
+          split -b 1900M ios26-root.simg.gz ios26-root.simg.gz.part-
+          ls -l
+          sha256sum ios26-root.simg.gz.part-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="rootfs-23F84-${{ github.run_id }}"
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            -t "iOS 26.5.2 (23F84) HFSX rootfs for userdata" \
+            -n "Case-sensitive HFSX root (OS + SystemOS + AppOS cryptexes, arm64e de-PACed). Split gzip parts of an Android sparse image."
+          gh release upload "$TAG" /mnt/work/ios26-root.simg.gz.part-* /mnt/work/SHA256SUMS.txt -R "$GITHUB_REPOSITORY"
+          echo "### rootfs release: $TAG" >> "$GITHUB_STEP_SUMMARY"
+          du -sh /mnt/work/* | tail -5 >> "$GITHUB_STEP_SUMMARY"
