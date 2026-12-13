@@ -411,12 +411,13 @@ void shim_main(uintptr_t dtb)
 	uint32_t sstride = sde.pipe ? rd32(sde.pipe + 0x24) & 0xffff : 0;
 	if (!con_init(sfb, sstride)) {
 		sde_autorefresh(1);
-		/* Loop forever: the pages come back around, so the camera can
-		 * retake any page it missed. A 10 s power press still exits. */
-		for (;;)
+		/* Two passes so the camera can catch a missed page, then carry
+		 * on and boot the payload: the NEXT boot shows this run's log. */
+		for (int pass = 0; pass < 2; pass++) {
 			showlog_run(ufs_ok);
+		}
 	}
-	reset();
+	/* fall through: boot the XNU payload (no reset) */
 #endif
 	save_log("ufs up");
 #ifdef SHIM_SMMUPROBE
