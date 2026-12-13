@@ -260,6 +260,19 @@ int ufs_scratch_write(uint32_t idx, uint32_t count, const void *buf)
 #endif
 }
 
+/* Read count blocks starting at block index idx of the rescue area. */
+int ufs_rescue_read(uint32_t idx, uint32_t count, void *buf)
+{
+	if (!ready || count == 0 || count > XFER_BLOCKS || idx >= UFS_RESCUE_BLOCKS ||
+	    count > UFS_RESCUE_BLOCKS - idx)
+		return -1;
+	uint32_t rc = read_blocks(scratch_first - UFS_RESCUE_BLOCKS + idx, count, data);
+	if (rc)
+		return -(int)rc;
+	vcopy(buf, data, count * BLOCK);
+	return 0;
+}
+
 /* Write count blocks to the rescue area just below the scratch area. */
 int ufs_rescue_write(uint32_t idx, uint32_t count, const void *buf)
 {

@@ -169,6 +169,52 @@ static void show_cursor(const char *what, const char *src)
 	show(what, text, text_len, 0xff000000);
 }
 
+/* The RAM-log rescue area: header "SWEETRSC", u64 total, u32 bytes, then the
+ * last bytes of the previous kernel's ring, written by ramlog.c before this
+ * boot loads anything over that memory. */
+static void show_rescue(void)
+{
+	struct { char magic[8]; uint64_t total; uint32_t bytes; } h;
+	char msg[128];
+	unsigned n;
+	static const char want[8] = { 'S', 'W', 'E', 'E', 'T', 'R', 'S', 'C' };
+
+	if (ufs_rescue_read(0, 1, text)) {
+		show("RESCUE", "read err", 8, 0xff400000);
+		return;
+	}
+	vcopy(&h, text, sizeof(h));
+	for (int i = 0; i < 8; i++) {
+		if (h.magic[i] != want[i]) {
+			n = fmt_snprintf(msg, sizeof(msg), "no SWEETRSC %x %x %x %x %x %x %x %x",
+			    (uint8_t)h.magic[0], (uint8_t)h.magic[1], (uint8_t)h.magic[2],
+			    (uint8_t)h.magic[3], (uint8_t)h.magic[4], (uint8_t)h.magic[5],
+			    (uint8_t)h.magic[6], (uint8_t)h.magic[7]);
+			show("RESCUE", msg, n, 0xff402000);
+			return;
+		}
+	}
+	uint32_t tail = h.bytes < 12288u ? h.bytes : 12288u;
+	uint64_t start = 4096u + (uint64_t)h.bytes - tail;
+	n = fmt_snprintf(msg, sizeof(msg), "total %lu bytes %u\n", h.total, h.bytes);
+	vcopy(text, msg, n);
+	text_len = n;
+	uint32_t got = 0;
+	while (got < tail) {
+		uint64_t at = start + got;
+		uint32_t blk = (uint32_t)(at / BLOCK), off = (uint32_t)(at % BLOCK);
+		uint32_t take = BLOCK - off < tail - got ? BLOCK - off : tail - got;
+		if (ufs_rescue_read(blk, 1, cblock)) {
+			show("RESCUE", "read err", 8, 0xff400000);
+			return;
+		}
+		vcopy(text + text_len, cblock + off, take);
+		text_len += take;
+		got += take;
+	}
+	show("RESCUE", text, text_len, 0xff001040);
+}
+
 void showlog_run(int ufs_ok)
 {
 	if (!ufs_ok) {
@@ -176,6 +222,9 @@ void showlog_run(int ufs_ok)
 		return;
 	}
 	show_shim_log();
+	/* Straight out of DRAM, rescued before this boot overwrote it: this is
+	 * the only copy of a run that hung before it could write anything. */
+	show_rescue();
 	/* RAM mirror first: it is written straight from the ring with no locks
 	 * and no I/O, so it holds the true tail of a run that hung. */
 	show_cursor("MIRCUR", (const char *)(XNU_MIRROR_PA + XNU_CURSOR_OFF));
