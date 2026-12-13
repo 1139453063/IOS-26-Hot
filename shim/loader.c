@@ -196,7 +196,9 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	ba->memSize = p->mem_size;
 	ba->topOfKernelData = top;
 	ba->Video.v_baseAddr = fb->base;
-	ba->Video.v_display = fb->base != 0;
+	/* v_display 0 => XNU creates its TEXT console (chars drawn into the fb)
+	 * instead of the graphics console (progress bar only, no kernel text). */
+	ba->Video.v_display = 0;
 	ba->Video.v_rowBytes = fb->stride;
 	ba->Video.v_width = fb->width;
 	ba->Video.v_height = fb->height;

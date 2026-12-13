@@ -140,7 +140,8 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, d22ap=False, canvas_height=2499, baseband=False):
+def build(seed=None, qemu=False, highmem=False, d22ap=False, canvas_height=2499, baseband=False,
+          no_pram=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     dram_base, dram_size = (QEMU_DRAM_BASE, QEMU_DRAM_SIZE) if qemu else (DRAM_BASE, DRAM_SIZE)
@@ -393,7 +394,7 @@ def build(seed=None, qemu=False, highmem=False, d22ap=False, canvas_height=2499,
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, backlight] + baseband_nodes + product + ([] if qemu else [ufs, pram]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, backlight] + baseband_nodes + product + ([] if qemu else ([ufs] if no_pram else [ufs, pram])))
 
 
 if __name__ == '__main__':
@@ -409,6 +410,7 @@ if __name__ == '__main__':
         d22ap='--d22ap' in sys.argv,
         canvas_height=canvas_h,
         baseband='--baseband' in sys.argv,
+        no_pram='--no-pram' in sys.argv,
     )
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

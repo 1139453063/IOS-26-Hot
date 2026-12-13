@@ -1,0 +1,504 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index aecf88c..b16e055 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -48,6 +48,7 @@ extern int get_preemption_level(void);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
++void sweet_trace(const char *fmt, ...);
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+@@ -166,7 +167,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		static int scsi_trace;
+ 		if (scsi_trace < 48) {
+ 			scsi_trace++;
+-			printf("SWEET UFS: cmd 0x%02x len %u\n", cdb[0], len);
++			sweet_trace("SWEET UFS: cmd 0x%02x len %u\n", cdb[0], len);
+ 		}
+ 	}
+ 	bzero(utrd, sizeof(*utrd));
+@@ -236,12 +237,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	while (ufs_rd(REG_UTRLDBR) & 1) {
+ 		uint64_t now = mach_absolute_time();
+ 		if (++spins == 1u << 20 || spins == 1u << 24) {
+-			printf("SWEET UFS: still waiting cmd 0x%02x spins %u abs %llu dbr 0x%x\n",
++			sweet_trace("SWEET UFS: still waiting cmd 0x%02x spins %u abs %llu dbr 0x%x\n",
+ 			    cdb[0], spins, (unsigned long long)now, ufs_rd(REG_UTRLDBR));
+ 		}
+ 		if (now > deadline) {
+ 			ufs_wr(REG_UTRLCLR, ~1u);
+-			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
++			sweet_trace("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+ 			return ETIMEDOUT;
+ 		}
+ 		if (sleepable && now >= spin_until) {
+@@ -270,7 +271,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+ 	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
+-		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
++		sweet_trace("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+ 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
+ 		return EIO;
+ 	}
+@@ -302,7 +303,7 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+-		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
++		sweet_trace("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+ 		return EPERM;
+ 	}
+ 	uint8_t cdb[10] = {
+@@ -329,7 +330,7 @@ ufs_find_partition(const char *want)
+ 		return error;
+ 	}
+ 	if (memcmp(b, "EFI PART", 8) != 0) {
+-		printf("SWEET UFS: LUN %u has no GPT\n", su.lun);
++		sweet_trace("SWEET UFS: LUN %u has no GPT\n", su.lun);
+ 		return ENXIO;
+ 	}
+ 	uint64_t entry_lba;
+@@ -338,7 +339,7 @@ ufs_find_partition(const char *want)
+ 	memcpy(&nent, b + 80, 4);
+ 	memcpy(&esz, b + 84, 4);
+ 	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
+-		printf("SWEET UFS: unsupported GPT entries %u x %u\n", nent, esz);
++		sweet_trace("SWEET UFS: unsupported GPT entries %u x %u\n", nent, esz);
+ 		return ENXIO;
+ 	}
+ 	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
+@@ -370,7 +371,7 @@ ufs_find_partition(const char *want)
+ 		su.nblocks = last - first + 1;
+ 		return 0;
+ 	}
+-	printf("SWEET UFS: no GPT partition named \"%s\"\n", want);
++	sweet_trace("SWEET UFS: no GPT partition named \"%s\"\n", want);
+ 	return ENOENT;
+ }
+ 
+@@ -379,16 +380,16 @@ ufs_take_over_host(void)
+ {
+ 	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
+ 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
+-		printf("SWEET UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		sweet_trace("SWEET UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
+ 		return ENXIO;
+ 	}
+ 	if (ufs_rd(REG_UTRLDBR)) {
+-		printf("SWEET UFS: requests outstanding from the bootloader\n");
++		sweet_trace("SWEET UFS: requests outstanding from the bootloader\n");
+ 		return EBUSY;
+ 	}
+ 	/* With RAM above 4 GiB (mkadt.py --highmem) the DMA memory can be there too. */
+ 	if (((su.dma_pa + DMA_SIZE - 1) >> 32) && !(ufs_rd(REG_CAP) & CAP_64AS)) {
+-		printf("SWEET UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
++		sweet_trace("SWEET UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
+ 		    su.dma_pa);
+ 		return ENXIO;
+ 	}
+@@ -402,7 +403,7 @@ ufs_take_over_host(void)
+ 	/* Never ring a doorbell unless the host uses our list. */
+ 	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+ 	    !(ufs_rd(REG_UTRLRSR) & 1)) {
+-		printf("SWEET UFS: host did not take our request list\n");
++		sweet_trace("SWEET UFS: host did not take our request list\n");
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -616,7 +617,7 @@ sweet_ufs_init(void)
+ 	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+ 	    size < 2 * sizeof(uintptr_t)) {
+-		printf("SWEET UFS: no /sweet-ufs node in the device tree\n");
++		sweet_trace("SWEET UFS: no /sweet-ufs node in the device tree\n");
+ 		return ENXIO;
+ 	}
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
+@@ -628,12 +629,12 @@ sweet_ufs_init(void)
+ 	su.cache = (cache == 1);
+ 	su.wait = (wait == 1);
+ 
+-	printf("SWEET UFS: init enter (reg 0x%lx/0x%lx)\n",
++	sweet_trace("SWEET UFS: init enter (reg 0x%lx/0x%lx)\n",
+ 	    (unsigned long)reg[0], (unsigned long)reg[1]);
+ 	su.regs = ml_io_map(reg[0], reg[1]);
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("SWEET UFS: no contiguous DMA memory\n");
++		sweet_trace("SWEET UFS: no contiguous DMA memory\n");
+ 		return ENOMEM;
+ 	}
+ 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
+@@ -643,12 +644,12 @@ sweet_ufs_init(void)
+ 	su.dma_pa = ptoa_64(pn);
+ 	su.lun = 0;
+ 	su.secsize = DEV_BSIZE;
+-	printf("SWEET UFS: dma_pa 0x%llx, taking over host (hce 0x%x hcs 0x%x dbr 0x%x)\n",
++	sweet_trace("SWEET UFS: dma_pa 0x%llx, taking over host (hce 0x%x hcs 0x%x dbr 0x%x)\n",
+ 	    su.dma_pa, ufs_rd(REG_HCE), ufs_rd(REG_HCS), ufs_rd(REG_UTRLDBR));
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	error = ufs_take_over_host();
+-	printf("SWEET UFS: host takeover err=%d (hce 0x%x hcs 0x%x)\n",
++	sweet_trace("SWEET UFS: host takeover err=%d (hce 0x%x hcs 0x%x)\n",
+ 	    error, ufs_rd(REG_HCE), ufs_rd(REG_HCS));
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+@@ -678,12 +679,12 @@ sweet_ufs_init(void)
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
+ 	su.writable = (rw != 0);
+ 	su.ready = true;
+-	printf("SWEET UFS: registered bdev %x\n", (unsigned)su.bdev);
+-	printf("SWEET UFS: lun %u first 0x%llx blocks %llu writable %d\n",
++	sweet_trace("SWEET UFS: registered bdev %x\n", (unsigned)su.bdev);
++	sweet_trace("SWEET UFS: lun %u first 0x%llx blocks %llu writable %d\n",
+ 	    su.lun, su.first_block, su.nblocks, su.writable);
+-	printf("SWEET UFS: step log_start\n");
++	sweet_trace("SWEET UFS: step log_start\n");
+ 	sweet_log_start();
+-	printf("SWEET UFS: step log_start ok\n");
++	sweet_trace("SWEET UFS: step log_start ok\n");
+ 
+ 	/*
+ 	 * SWEET bring-up: the auxiliary device drivers only ever run from here,
+@@ -694,13 +695,13 @@ sweet_ufs_init(void)
+ 	uint32_t aux = 0;
+ 	PE_parse_boot_argn("ufsaux", &aux, sizeof(aux));
+ 	if (!aux) {
+-		printf("SWEET UFS: aux drivers skipped (ufsaux=0)\n");
++		sweet_trace("SWEET UFS: aux drivers skipped (ufsaux=0)\n");
+ 		return 0;
+ 	}
+ #define SWEET_STEP(name, call) do {                     \
+-	printf("SWEET UFS: step " name "\n");          \
++	sweet_trace("SWEET UFS: step " name "\n");          \
+ 	call;                                           \
+-	printf("SWEET UFS: step " name " ok\n");       \
++	sweet_trace("SWEET UFS: step " name " ok\n");       \
+ } while (0)
+ 	SWEET_STEP("sample", sweet_sample_start());
+ 	SWEET_STEP("cpufreq", sweet_cpufreq_init());
+@@ -716,7 +717,7 @@ sweet_ufs_init(void)
+ 	SWEET_STEP("rmx1931_haptic", rmx1931_haptic_init());
+ 	SWEET_STEP("usb", sweet_usb_probe());
+ #undef SWEET_STEP
+-	printf("SWEET UFS: aux drivers done\n");
++	sweet_trace("SWEET UFS: aux drivers done\n");
+ 	return 0;
+ }
+ 
+@@ -804,7 +805,7 @@ sweet_log_mirror_start(void)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	sweet_mirror_hdr = h;
+ 	sweet_mirror_ring = r;
+-	printf("SWEET LOG: uncached mirror at 0x%llx for crash rescue\n", SWEET_MIRROR_PA);
++	sweet_trace("SWEET LOG: uncached mirror at 0x%llx for crash rescue\n", SWEET_MIRROR_PA);
+ }
+ 
+ /*
+@@ -845,6 +846,29 @@ sweet_log_append(const char *c, int size)
+ 	}
+ }
+ 
++/*
++ * Append a trace line to the persistent ring WITHOUT going through the
++ * console. Bring-up diagnostics must survive a console that stopped draining
++ * (ring full / scroll) - and must not be the thing that blocks on it.
++ */
++void sweet_trace(const char *fmt, ...);
++
++void
++sweet_trace(const char *fmt, ...)
++{
++	char buf[256];
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		if (n > (int)sizeof(buf) - 1) {
++			n = (int)sizeof(buf) - 1;
++		}
++		sweet_log_append(buf, n);
++	}
++}
++
+ /*
+  * Copy console bytes [*pos, total) (at most max) for live log streaming
+  * (sweet_usb.c). A reader that fell more than the ring behind skips ahead.
+@@ -881,55 +905,65 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
+-static void
+-sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
++/* One flush pass: everything newer than *flushed goes to disk. Sleepable context. */
++static int
++sweet_log_write_pending(uint64_t *flushed, uint64_t *seq)
+ {
+ 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+-	uint64_t flushed = 0, seq = 0;
+ 	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t pos;
++	int error = 0;
+ 
+-	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+-	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+-	for (bool first = true;; first = false) {
+-		if (!first) {
+-			(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
+-		}
+-		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+-		if (total == flushed) {
+-			continue;
+-		}
+-		uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
+-		int error = 0;
++	if (total == *flushed) {
++		return 0;
++	}
++	pos = total - *flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : *flushed;
+ 
+-		lck_mtx_lock(&sweet_ufs_lock);
+-		while (pos < total && !error) {
+-			uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
+-			uint32_t blk = off / UFS_BLOCK;
+-			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
+-			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
+-			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
+-			memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
+-			error = ufs_write_blocks(base + 1 + blk, n);
+-			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
+-		}
+-		if (!error) {
+-			struct sweet_log_header h = {
+-				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
+-				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
+-			};
+-			bzero(bounce, UFS_BLOCK);
+-			memcpy(bounce, &h, sizeof(h));
+-			error = ufs_write_blocks(base, 1);
+-		}
+-		if (!error) {
+-			error = ufs_sync_cache();
+-		}
+-		lck_mtx_unlock(&sweet_ufs_lock);
++	lck_mtx_lock(&sweet_ufs_lock);
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
++		uint32_t blk = off / UFS_BLOCK;
++		uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
++		    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
++		memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
++		error = ufs_write_blocks(base + 1 + blk, n);
++		pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
++	}
++	if (!error) {
++		struct sweet_log_header h = {
++			.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++			.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++*seq,
++		};
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = ufs_write_blocks(base, 1);
++	}
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (!error) {
++		*flushed = total;
++	}
++	return error;
++}
++
++static void
++sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static uint64_t flushed, seq;
++
++	sweet_trace("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
++	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, su.first_block + su.nblocks - SWEET_LOG_BLOCKS);
++	for (;;) {
++		int error = sweet_log_write_pending(&flushed, &seq);
+ 		if (error) {
+-			printf("SWEET LOG: write failed (%d), stopping\n", error);
++			sweet_trace("SWEET LOG: write failed (%d), stopping\n", error);
+ 			return;
+ 		}
+-		flushed = total;
++		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
+ 	}
+ }
+ 
+@@ -943,6 +977,19 @@ sweet_log_flush_now(void)
+ 	delay(500 * 1000);
+ }
+ 
++static void
++sweet_hb_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static uint64_t flushed, seq;
++	uint64_t n = 0;
++
++	for (;;) {
++		int error = sweet_log_write_pending(&flushed, &seq);
++		sweet_trace("HB %llu (log write %d)\n", ++n, error);
++		(void)tsleep(&sweet_log_chan, PZERO, "sweethb", hz);
++	}
++}
++
+ static void
+ sweet_log_start(void)
+ {
+@@ -960,6 +1007,11 @@ sweet_log_start(void)
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (PE_parse_boot_argn("sweethb", &on, sizeof(on)) && on) {
++		if (kernel_thread_start(sweet_hb_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
+ }
+ 
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 9b05294..af25f44 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -385,6 +385,10 @@ process_name(const char *s, proc_t p)
+ 
+ /* To allow these values to be patched, they're globals here */
+ #include <machine/vmparam.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern void sweet_trace(const char *fmt, ...);   /* bsd/dev/sweet_ufs.c: ring-only trace */
++#endif
+ struct rlimit vm_initial_limit_stack = { .rlim_cur = DFLSSIZ, .rlim_max = MAXSSIZ - PAGE_MAX_SIZE };
+ struct rlimit vm_initial_limit_data = { .rlim_cur = DFLDSIZ, .rlim_max = MAXDSIZ };
+ struct rlimit vm_initial_limit_core = { .rlim_cur = DFLCSIZ, .rlim_max = MAXCSIZ };
+@@ -897,16 +901,16 @@ bsd_init(void)
+ #endif /* NETWORKING */
+ 	{
+ 		extern uint64_t mach_absolute_time(void);
+-		printf("BSD_TRACE: net_init_run done, t0=%llu\n",
++		sweet_trace("BSD_TRACE: net_init_run done, t0=%llu\n",
+ 		    (unsigned long long)mach_absolute_time());
+ 		IOSleep(20);
+-		printf("BSD_TRACE: clock check t1=%llu\n",
++		sweet_trace("BSD_TRACE: clock check t1=%llu\n",
+ 		    (unsigned long long)mach_absolute_time());
+ 	}
+ 
+ 	bsd_init_kprintf("calling inittodr\n");
+ 	inittodr(0);
+-	printf("BSD_TRACE: inittodr done\n");
++	sweet_trace("BSD_TRACE: inittodr done\n");
+ 
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+@@ -1039,7 +1043,7 @@ bsd_init(void)
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
+-		printf("BSD_TRACE: devfs_kernel_mount done\n");
++		sweet_trace("BSD_TRACE: devfs_kernel_mount done\n");
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 		{
+ 			extern void rmx1931_audio_init(void);
+@@ -1048,30 +1052,30 @@ bsd_init(void)
+ 			uint32_t diag = 0;
+ 
+ 			PE_parse_boot_argn("sweetdiag", &diag, sizeof(diag));
+-			printf("BSD_TRACE: audio init\n");
++			sweet_trace("BSD_TRACE: audio init\n");
+ 			rmx1931_audio_init();
+-			printf("BSD_TRACE: audio init ok\n");
++			sweet_trace("BSD_TRACE: audio init ok\n");
+ 			if (diag) {
+-				printf("BSD_TRACE: diag init\n");
++				sweet_trace("BSD_TRACE: diag init\n");
+ 				sweet_diag_init();
+-				printf("BSD_TRACE: diag init ok\n");
++				sweet_trace("BSD_TRACE: diag init ok\n");
+ 			} else {
+-				printf("BSD_TRACE: diag init skipped (sweetdiag=0)\n");
++				sweet_trace("BSD_TRACE: diag init skipped (sweetdiag=0)\n");
+ 			}
+ 			{
+ 				uint32_t files = 0;
+ 				PE_parse_boot_argn("sweetfiles", &files, sizeof(files));
+ 				if (files) {
+-					printf("BSD_TRACE: files start\n");
++					sweet_trace("BSD_TRACE: files start\n");
+ 					sweet_files_start();
+-					printf("BSD_TRACE: files start ok\n");
++					sweet_trace("BSD_TRACE: files start ok\n");
+ 				} else {
+-					printf("BSD_TRACE: files start skipped (sweetfiles=0)\n");
++					sweet_trace("BSD_TRACE: files start skipped (sweetfiles=0)\n");
+ 				}
+ 			}
+ 		}
+ #endif
+-		printf("BSD_TRACE: devfs block done\n");
++		sweet_trace("BSD_TRACE: devfs block done\n");
+ 	}
+ #endif /* DEVFS */
+ 
+@@ -1154,7 +1158,7 @@ bsdinit_task(void)
+ {
+ 	proc_t p = current_proc();
+ 
+-	printf("BSD_TRACE: bsdinit_task enter\n");
++	sweet_trace("BSD_TRACE: bsdinit_task enter\n");
+ 	process_name("init", p);
+ 
+ 	/* Set up exception-to-signal reflection */
+@@ -1165,7 +1169,7 @@ bsdinit_task(void)
+ #endif
+ 
+ 	vm_init_before_launchd();
+-	printf("BSD_TRACE: vm_init_before_launchd done\n");
++	sweet_trace("BSD_TRACE: vm_init_before_launchd done\n");
+ 
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+@@ -1199,15 +1203,15 @@ bsdinit_task(void)
+ 	}
+ 	{
+ 		extern void sweet_exec_inject_init(void);
+-		printf("BSD_TRACE: exec inject init\n");
++		sweet_trace("BSD_TRACE: exec inject init\n");
+ 		sweet_exec_inject_init();
+-		printf("BSD_TRACE: exec inject init ok\n");
++		sweet_trace("BSD_TRACE: exec inject init ok\n");
+ 	}
+ #endif
+ 
+-	printf("BSD_TRACE: load_init_program\n");
++	sweet_trace("BSD_TRACE: load_init_program\n");
+ 	load_init_program(p);
+-	printf("BSD_TRACE: load_init_program returned (!)\n");
++	sweet_trace("BSD_TRACE: load_init_program returned (!)\n");
+ 	lock_trace = 1;
+ }
+ 
+@@ -1240,9 +1244,9 @@ setconf(void)
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
+-	printf("BSD_TRACE: setconf enter\n");
++	sweet_trace("BSD_TRACE: setconf enter\n");
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
+-	printf("BSD_TRACE: IOFindBSDRoot done err=%d dev=%x\n", err, (unsigned)rootdev);
++	sweet_trace("BSD_TRACE: IOFindBSDRoot done err=%d dev=%x\n", err, (unsigned)rootdev);
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
+ 		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */

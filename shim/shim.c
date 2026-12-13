@@ -127,6 +127,22 @@ static void set_hard_reset(void)
 		   rc);
 }
 
+/*
+ * Stage19 diagnostic: leave the PS_HOLD reset DISABLED, so neither a panicking
+ * kernel (halt_restart) nor a TZ watchdog bite can power-cycle the phone. The
+ * device then hangs on the last line it managed to print, which is exactly
+ * what the camera needs. A 10 s power-button long press still cuts power.
+ */
+static void hold_ps_hold(void)
+{
+	uint8_t ctl2 = 0xff, after = 0xff;
+	int rc = spmi_read(0, PON_PS_HOLD_RESET_CTL2, &ctl2);
+	if (!rc)
+		rc = spmi_write(0, PON_PS_HOLD_RESET_CTL2, ctl2 & ~PON_RESET_EN);
+	spmi_read(0, PON_PS_HOLD_RESET_CTL2, &after);
+	log_printf("ps_hold reset left OFF: ctl2 %x -> %x (rc %d)\n", ctl2, after, rc);
+}
+
 static void __attribute__((noreturn)) reset(void)
 {
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -366,7 +382,7 @@ void shim_main(uintptr_t dtb)
 		log_pmic();
 		set_reboot_bootloader();
 #if !defined(SHIM_READONLY) && !defined(SHIM_WARM_RESET)
-		set_hard_reset();
+		hold_ps_hold();
 #endif
 	}
 	/* Probe runs reset themselves; only an XNU boot arms the watchdog. */
@@ -395,7 +411,10 @@ void shim_main(uintptr_t dtb)
 	uint32_t sstride = sde.pipe ? rd32(sde.pipe + 0x24) & 0xffff : 0;
 	if (!con_init(sfb, sstride)) {
 		sde_autorefresh(1);
-		showlog_run(ufs_ok);
+		/* Loop forever: the pages come back around, so the camera can
+		 * retake any page it missed. A 10 s power press still exits. */
+		for (;;)
+			showlog_run(ufs_ok);
 	}
 	reset();
 #endif
@@ -444,7 +463,10 @@ void shim_main(uintptr_t dtb)
 	/* An XNU payload in the ramdisk means: boot it. */
 	struct loader_fb lfb = { fb, stride, FB_W, FB_H, save_before_jump };
 	if (loader_has_payload(dtb)) {
-		wdt_arm(30);
+		/* Nothing feeds the SoC watchdog once XNU runs, and a 600 s arm
+		 * did not stop the ~30 s reset (stage17), so the bite is not ours
+		 * to control: leave it disabled and let stage19 hang instead. */
+		log_printf("wdt: not armed (en %x)\n", rd32(WDT_BASE + 0x08));
 		if (con_ok) {
 			con_clear(0xff102038);
 			con_str("XNU payload found", "jumping");
