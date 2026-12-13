@@ -1,0 +1,221 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 92b6c8c..de1a86f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -122,6 +122,7 @@ static struct {
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
++	bool hw;                                /* controller taken over, partition known */
+ } su;
+ 
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+@@ -607,8 +608,14 @@ static const struct cdevsw sweet_ufs_cdevsw = {
+ 
+ void sweet_log_mark(const char *tag);   /* bsd_init checkpoints */
+ 
++/*
++ * Controller bring-up, split out of sweet_ufs_init() so bsd_init can call it
++ * on its very first instruction: the ring writer needs su.first_block and a
++ * DMA buffer long before the BSD root device is registered, and a hang in
++ * between used to leave no trace anywhere at all.
++ */
+ static int
+-sweet_ufs_init(void)
++sweet_ufs_hw_start(void)
+ {
+ 	DTEntry node;
+ 	uintptr_t const *reg = NULL;
+@@ -616,6 +623,9 @@ sweet_ufs_init(void)
+ 	char want[64] = "userdata";
+ 	int error;
+ 
++	if (su.hw) {
++		return 0;
++	}
+ 	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+ 	    size < 2 * sizeof(uintptr_t)) {
+@@ -666,6 +676,43 @@ sweet_ufs_init(void)
+ 	if (error) {
+ 		return error;
+ 	}
++	/* The bounds are known, so writes are legal from here on: let the ring
++	 * writer at it before the BSD device exists. */
++	su.writable = (rw != 0);
++	su.ready = true;
++	su.hw = true;
++	return 0;
++}
++
++int sweet_ufs_early_init(void);
++void sweet_log_stage(const char *tag);
++
++/* Called at the top of bsd_init(): controller up, cursor checkpoint on disk. */
++int
++sweet_ufs_early_init(void)
++{
++	int error = sweet_ufs_hw_start();
++
++	if (error) {
++		sweet_trace("SWEET UFS: early init failed %d\n", error);
++		return error;
++	}
++	sweet_log_stage("ufs-hw-ok");
++	return 0;
++}
++
++static int
++sweet_ufs_init(void)
++{
++	int error = sweet_ufs_hw_start();
++
++	if (error) {
++		return error;
++	}
++	if (su.bmajor) {
++		return 0;                       /* registered already */
++	}
++	sweet_log_stage("ufs-register");
+ 
+ 	su.bmajor = bdevsw_add(-1, &sweet_ufs_bdevsw);
+ 	if (su.bmajor < 0) {
+@@ -678,16 +725,14 @@ sweet_ufs_init(void)
+ 	su.bdev = makedev(su.bmajor, 0);
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+-	/* Only now, with the partition bounds known, can writes be allowed. */
+-	su.writable = (rw != 0);
+-	su.ready = true;
+ 	sweet_trace("SWEET UFS: registered bdev %x\n", (unsigned)su.bdev);
+ 	sweet_trace("SWEET UFS: lun %u first 0x%llx blocks %llu writable %d\n",
+ 	    su.lun, su.first_block, su.nblocks, su.writable);
+ 	sweet_trace("SWEET UFS: step log_start\n");
++	sweet_log_stage("pre-log-start");
+ 	sweet_log_start();
+ 	sweet_trace("SWEET UFS: step log_start ok\n");
+-	sweet_log_mark("ufs-init-done");
++	sweet_log_mark("post-log-start");
+ 
+ 	/*
+ 	 * SWEET bring-up: the auxiliary device drivers only ever run from here,
+@@ -1030,6 +1075,7 @@ sweet_log_flush(bool may_sleep)
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (!error) {
+ 		sweet_log_flushed = total;
++		sweet_log_err = 0;
+ 	} else {
+ 		sweet_log_err = (uint32_t)error;
+ 		sweet_log_err_lba = base;
+@@ -1065,6 +1111,43 @@ sweet_log_mark(const char *tag)
+ 	sweet_log_publish();
+ 	(void)sweet_log_flush(false);
+ }
++
++/*
++ * Checkpoint for the bring-up of the ring writer itself. Unlike
++ * sweet_log_mark() this writes ONLY the cursor block: one 4 KiB write, no ring
++ * and no header, so a failure here cannot be confused with a failure of the
++ * ring copy, and the cost stays small enough to call in the middle of bsd_init.
++ * The tag ends up in the cursor's data tail, i.e. on the shim's DISKCUR page.
++ */
++void
++sweet_log_stage(const char *tag)
++{
++	void *bounce;
++	uint64_t base;
++	int error;
++
++	sweet_trace("STAGE %s\n", tag);
++	sweet_log_publish();
++	if (!su.ready || !su.writable) {
++		return;
++	}
++	if (!lck_mtx_try_lock(&sweet_ufs_lock)) {
++		return;                         /* someone else's I/O is in flight */
++	}
++	bounce = (void *)(su.dma + DMA_BOUNCE);
++	base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
++	memcpy(bounce, sweet_cursor_buf, UFS_BLOCK);
++	error = ufs_write_blocks(base - 1, 1);
++	if (!error) {
++		sweet_log_flushes++;
++		sweet_log_err = 0;
++	} else {
++		sweet_log_err = (uint32_t)error;
++		sweet_log_err_lba = base - 1;
++		(void)ufs_sync_cache();
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
+ /* Wake the log thread and give it time to write the ring (exit path, before a panic). */
+ void sweet_log_flush_now(void);
+ 
+@@ -1092,6 +1175,7 @@ sweet_log_start(void)
+ 	uint32_t on = 1;
+ 	thread_t thread;
+ 
++	sweet_log_stage("ls-enter");
+ 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
+ 	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
+ 		return;
+@@ -1103,11 +1187,13 @@ sweet_log_start(void)
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	sweet_log_stage("ls-thread-ok");
+ 	if (PE_parse_boot_argn("sweethb", &on, sizeof(on)) && on) {
+ 		if (kernel_thread_start(sweet_hb_thread, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+ 		}
+ 	}
++	sweet_log_stage("ls-done");
+ }
+ 
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 7c30f51..b8f327a 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -518,6 +518,21 @@ bsd_init(void)
+ 
+ 	throttle_init();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * Bring the UFS controller up on the very first instruction: from here
++	 * on every checkpoint below lands in the cursor block even when the boot
++	 * dies before the BSD root device is registered, which used to be a
++	 * completely silent failure (the console never got as far as graphics).
++	 */
++	{
++		extern int sweet_ufs_early_init(void);
++		extern void sweet_log_stage(const char *tag);
++		(void)sweet_ufs_early_init();
++		sweet_log_stage("bsd-init-enter");
++	}
++#endif
++
+ 	printf(copyright);
+ 
+ #if CONFIG_DEV_KMEM
+@@ -714,6 +729,8 @@ bsd_init(void)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	/* AMFI's MAC policy is built in on SWEET (bsd/kern/sweet_amfi.c). */
+ 	extern void sweet_amfi_policy_register(void);
++	extern void sweet_log_stage(const char *tag);
++	sweet_log_stage("post-vfsinit");
+ 	sweet_amfi_policy_register();
+ #endif
+ 
+@@ -898,6 +915,10 @@ bsd_init(void)
+ 	 * the clients that are waiting for the networking stack to be usable.
+ 	 */
+ 	bsd_init_kprintf("calling net_init_run\n");
++	{
++		extern void sweet_log_stage(const char *tag);
++		sweet_log_stage("pre-net-init");
++	}
+ 	net_init_run();
+ #endif /* NETWORKING */
+ 	{
