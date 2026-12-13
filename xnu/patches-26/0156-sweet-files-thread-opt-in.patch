@@ -1,0 +1,25 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4196b87..9b05294 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1058,9 +1058,17 @@ bsd_init(void)
+ 			} else {
+ 				printf("BSD_TRACE: diag init skipped (sweetdiag=0)\n");
+ 			}
+-			printf("BSD_TRACE: files start\n");
+-			sweet_files_start();
+-			printf("BSD_TRACE: files start ok\n");
++			{
++				uint32_t files = 0;
++				PE_parse_boot_argn("sweetfiles", &files, sizeof(files));
++				if (files) {
++					printf("BSD_TRACE: files start\n");
++					sweet_files_start();
++					printf("BSD_TRACE: files start ok\n");
++				} else {
++					printf("BSD_TRACE: files start skipped (sweetfiles=0)\n");
++				}
++			}
+ 		}
+ #endif
+ 		printf("BSD_TRACE: devfs block done\n");
