@@ -1,0 +1,142 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5c8a75f..1c4be6f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -162,6 +162,13 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
+ 
+ 	assert(len <= BOUNCE_SIZE);
++	{
++		static int scsi_trace;
++		if (scsi_trace < 48) {
++			scsi_trace++;
++			printf("SWEET UFS: cmd 0x%02x len %u\n", cdb[0], len);
++		}
++	}
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
+ 
+@@ -225,8 +232,13 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		spin_until += mach_absolute_time();
+ 		nanoseconds_to_absolutetime(CMD_SLEEP_NS, &sleep_interval);
+ 	}
++	unsigned spins = 0;
+ 	while (ufs_rd(REG_UTRLDBR) & 1) {
+ 		uint64_t now = mach_absolute_time();
++		if (++spins == 1u << 20 || spins == 1u << 24) {
++			printf("SWEET UFS: still waiting cmd 0x%02x spins %u abs %llu dbr 0x%x\n",
++			    cdb[0], spins, (unsigned long long)now, ufs_rd(REG_UTRLDBR));
++		}
+ 		if (now > deadline) {
+ 			ufs_wr(REG_UTRLCLR, ~1u);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+@@ -616,6 +628,8 @@ sweet_ufs_init(void)
+ 	su.cache = (cache == 1);
+ 	su.wait = (wait == 1);
+ 
++	printf("SWEET UFS: init enter (reg 0x%lx/0x%lx)\n",
++	    (unsigned long)reg[0], (unsigned long)reg[1]);
+ 	su.regs = ml_io_map(reg[0], reg[1]);
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+@@ -629,9 +643,13 @@ sweet_ufs_init(void)
+ 	su.dma_pa = ptoa_64(pn);
+ 	su.lun = 0;
+ 	su.secsize = DEV_BSIZE;
++	printf("SWEET UFS: dma_pa 0x%llx, taking over host (hce 0x%x hcs 0x%x dbr 0x%x)\n",
++	    su.dma_pa, ufs_rd(REG_HCE), ufs_rd(REG_HCS), ufs_rd(REG_UTRLDBR));
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	error = ufs_take_over_host();
++	printf("SWEET UFS: host takeover err=%d (hce 0x%x hcs 0x%x)\n",
++	    error, ufs_rd(REG_HCE), ufs_rd(REG_HCS));
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */
+@@ -660,6 +678,7 @@ sweet_ufs_init(void)
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
+ 	su.writable = (rw != 0);
+ 	su.ready = true;
++	printf("SWEET UFS: registered bdev %x\n", (unsigned)su.bdev);
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 8853051..06d8c7e 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -506,7 +506,7 @@ bsd_init(void)
+ #define DEBUG_BSDINIT 1
+ 
+ #if DEBUG_BSDINIT
+-#define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
++#define bsd_init_kprintf(x, ...) printf("bsd_init: " x, ## __VA_ARGS__)
+ #else
+ #define bsd_init_kprintf(x, ...)
+ #endif
+@@ -895,9 +895,18 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling net_init_run\n");
+ 	net_init_run();
+ #endif /* NETWORKING */
++	{
++		extern uint64_t mach_absolute_time(void);
++		printf("BSD_TRACE: net_init_run done, t0=%llu\n",
++		    (unsigned long long)mach_absolute_time());
++		IOSleep(20);
++		printf("BSD_TRACE: clock check t1=%llu\n",
++		    (unsigned long long)mach_absolute_time());
++	}
+ 
+ 	bsd_init_kprintf("calling inittodr\n");
+ 	inittodr(0);
++	printf("BSD_TRACE: inittodr done\n");
+ 
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+@@ -1202,7 +1211,9 @@ setconf(void)
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
++	printf("BSD_TRACE: setconf enter\n");
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
++	printf("BSD_TRACE: IOFindBSDRoot done err=%d dev=%x\n", err, (unsigned)rootdev);
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
+ 		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 09eb181..7b2fe0a 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -703,6 +703,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 
+ 	int xchar, dchar;
+ 
++	IOLog("BSD_TRACE: IOFindBSDRoot enter\n");
++
+ 	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
+ 	matching = IOService::serviceMatching(gIOResourcesKey);
+ 	assert(matching);
+@@ -715,6 +717,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 	matching->release();
+ 	matching = NULL;
++	IOLog("BSD_TRACE: IOBSD matching wait done\n");
+ 
+ 	if (mountAttempts++) {
+ 		IOLog("mount(%d) failed\n", mountAttempts);
+@@ -731,6 +734,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	    && !PE_parse_boot_argn("rootdev", rdBootVar, kMaxBootVar )) {
+ 		rdBootVar[0] = 0;
+ 	}
++	IOLog("BSD_TRACE: rd='%s'\n", rdBootVar);
+ 
+ 	if ((regEntry = IORegistryEntry::fromPath( "/chosen", gIODTPlane ))) {
+ 		do {
+@@ -796,6 +800,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	IOLog("BSD_TRACE: reached sweet ufs branch\n");
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+ //
