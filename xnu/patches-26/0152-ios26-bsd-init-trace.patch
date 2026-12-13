@@ -1,0 +1,17 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -499,6 +499,11 @@
+ #if HAS_UPSI_FAILURE_INJECTION
+ 	check_for_failure_injection(XNU_STAGE_BSD_INIT_START);
+ #endif
+ 
+-#define DEBUG_BSDINIT 0
++/*
++ * SWEET bring-up: print every bsd_init step ("calling X") so the camera can
++ * see where the boot stops when the root mount never happens (stage19 hung
++ * right after net_attach and nothing said which call was next).
++ */
++#define DEBUG_BSDINIT 1
+ 
+ #if DEBUG_BSDINIT
