@@ -24,14 +24,27 @@
 
 #define BLOCK		4096u
 #define XNU_RING_SIZE	(4u << 20)	/* sweet_ufs.c SWEET_LOG_SIZE */
+#define XNU_MIRROR_PA	0x1fe000000UL	/* sweet_ufs.c SWEET_MIRROR_PA */
+#define XNU_CURSOR_OFF	(0x1000u + XNU_RING_SIZE)
 
 static char text[UFS_SCRATCH_BLOCKS * BLOCK] __attribute__((aligned(4096)));
+static char cblock[BLOCK] __attribute__((aligned(4096)));
 static unsigned text_len;
 
 struct sweetlog_header {
 	char magic[8];
 	uint32_t version, size;
 	uint64_t total, seq;
+};
+
+/* Must match struct sweet_cursor in bsd/dev/sweet_ufs.c. */
+struct sweet_cursor {
+	char magic[8];
+	uint32_t seq, bytes;
+	uint64_t total;
+	uint32_t err, flushes;
+	uint64_t err_lba, ring_size;
+	char data[BLOCK - 48];
 };
 
 /* what: page title, at most one console row ("<what> <page>/<pages> @<offset>"). */
@@ -123,6 +136,39 @@ static void show_xnu_log(void)
 	show("XNULOG", text, text_len, 0xff000000);
 }
 
+static int cur_magic_ok(const char *m)
+{
+	static const char want[8] = { 'S', 'W', 'E', 'E', 'T', 'C', 'U', 'R' };
+	for (int i = 0; i < 8; i++)
+		if (m[i] != want[i])
+			return 0;
+	return 1;
+}
+
+/* One "cursor" block (RAM mirror or UFS): metadata line plus the ring tail. */
+static void show_cursor(const char *what, const char *src)
+{
+	char msg[128];
+	vcopy(cblock, src, BLOCK);
+	struct sweet_cursor *c = (struct sweet_cursor *)cblock;
+	if (!cur_magic_ok(c->magic)) {
+		unsigned n = fmt_snprintf(msg, sizeof(msg), "no SWEETCUR %x %x %x %x %x %x %x %x",
+		    (uint8_t)c->magic[0], (uint8_t)c->magic[1], (uint8_t)c->magic[2],
+		    (uint8_t)c->magic[3], (uint8_t)c->magic[4], (uint8_t)c->magic[5],
+		    (uint8_t)c->magic[6], (uint8_t)c->magic[7]);
+		show(what, msg, n, 0xff402000);
+		return;
+	}
+	unsigned n = fmt_snprintf(msg, sizeof(msg), "seq %u bytes %u total %lu err %u flush %u lba %lx\n",
+	    c->seq, c->bytes, c->total, c->err, c->flushes, c->err_lba);
+	vcopy(text, msg, n);
+	text_len = n;
+	unsigned bytes = c->bytes > (unsigned)sizeof(c->data) ? (unsigned)sizeof(c->data) : c->bytes;
+	vcopy(text + text_len, c->data, bytes);
+	text_len += bytes;
+	show(what, text, text_len, 0xff000000);
+}
+
 void showlog_run(int ufs_ok)
 {
 	if (!ufs_ok) {
@@ -130,6 +176,18 @@ void showlog_run(int ufs_ok)
 		return;
 	}
 	show_shim_log();
+	/* RAM mirror first: it is written straight from the ring with no locks
+	 * and no I/O, so it holds the true tail of a run that hung. */
+	show_cursor("MIRCUR", (const char *)(XNU_MIRROR_PA + XNU_CURSOR_OFF));
+	{
+		/* The kernel's ring writer also drops the same block at scratch
+		 * block 63; that copy survives if the RAM mirror does not. */
+		if (ufs_scratch_read(UFS_SCRATCH_BLOCKS - 1, 1, text)) {
+			show("DISKCUR", "read err", 8, 0xff400000);
+		} else {
+			show_cursor("DISKCUR", text);
+		}
+	}
 	show_xnu_log();
 	con_clear(0xff004000);
 	con_text("SHOWLOG done", 12, YELLOW);
