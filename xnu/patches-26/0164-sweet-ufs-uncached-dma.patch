@@ -1,0 +1,20 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -642,6 +642,17 @@
+ 		return ENOMEM;
+ 	}
+ 	su.dma_pa = ptoa_64(pn);
++	/*
++	 * Map the request list, the UCD and the bounce buffer through an uncached
++	 * device window.  The cached kernel alias of the same pages was serving
++	 * stale lines after a DMA read, which made file data read back as zeros
++	 * while the device had actually delivered the right bytes.
++	 */
++	su.dma = ml_io_map(su.dma_pa, DMA_SIZE);
++	if (!su.dma) {
++		sweet_trace("SWEET UFS: no uncached window for the DMA block\n");
++		return ENOMEM;
++	}
+ 	su.lun = 0;
+ 	su.secsize = DEV_BSIZE;
+ 	sweet_trace("SWEET UFS: dma_pa 0x%llx, taking over host (hce 0x%x hcs 0x%x dbr 0x%x)\n",
