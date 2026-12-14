@@ -33,10 +33,9 @@ jobs:
           cd /mnt/img
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'ios26-root.simg.gz.part-*'
           ls -l
-          cat ios26-root.simg.gz.part-* | gunzip -c | img2simg - /mnt/img/root.img 2>/dev/null || {
-            cat ios26-root.simg.gz.part-* | gunzip -c > /mnt/img/root.simg
-            simg2img /mnt/img/root.simg /mnt/img/root.img
-          }
+          cat ios26-root.simg.gz.part-* | gunzip -c > /mnt/img/root.simg
+          simg2img /mnt/img/root.simg /mnt/img/root.img
+          rm -f /mnt/img/root.simg
           ls -l /mnt/img
           rm -f ios26-root.simg.gz.part-* /mnt/img/root.simg
           df -h /mnt
