@@ -1,0 +1,77 @@
+name: diagcopy
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/diagcopy.yml"
+
+jobs:
+  copy:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fuse3 libfuse3-dev cmake pkg-config zlib1g-dev libbz2-dev libssl-dev \
+            unzip attr rsync hfsprogs
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe hfsplus
+          grep -qw hfsplus /proc/filesystems
+          git clone --recursive --depth 1 https://github.com/sgan81/apfs-fuse.git /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/dev/null
+          sudo install -m 0755 /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/apfs-fuse
+          gh release download v3.1.761 -R blacktop/ipsw \
+            -p "ipsw_3.1.761_linux_x86_64.tar.gz" -O /tmp/ipsw.tar.gz
+          mkdir -p /tmp/ipswbin && tar xzf /tmp/ipsw.tar.gz -C /tmp/ipswbin
+          sudo install -m 0755 /tmp/ipswbin/ipsw /usr/local/bin/ipsw
+
+      - name: Fetch IPSW parts
+        run: |
+          sudo mkdir -p /mnt/work && sudo chown -R "$USER":"$USER" /mnt/work
+          cd /mnt/work
+          curl -L --retry 5 --retry-delay 5 -o ipsw.zip \
+            "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/140-25381/6ABE5EEB-511D-4DF4-AB43-FE86D0A7718A/iPhone12,3,iPhone12,5_26.5.2_23F84_Restore.ipsw"
+          unzip -o -q ipsw.zip "*.dmg" "*.dmg.aea"
+          rm -f ipsw.zip
+          ls -l
+
+      - name: Round-trip /sbin and /usr/lib/dyld through an HFSX image
+        run: |
+          cd /mnt/work
+          sudo chmod 666 /dev/fuse
+          ipsw fw aea 094-55352-108.dmg.aea -o . >/dev/null
+          mkdir -p src
+          sudo apfs-fuse 094-55352-108.dmg src
+          echo "-- source sizes and hashes"
+          sudo sha256sum src/root/sbin/launchd src/root/usr/lib/dyld | tee /mnt/work/hashes.src
+          sudo stat -c '%s %n' src/root/sbin/launchd src/root/usr/lib/dyld
+
+          truncate -s 128M test.img
+          mkfs.hfsplus -s -v TESTVOL test.img
+          mkdir -p dst
+          sudo mount -t hfsplus -o loop,force test.img dst
+          sudo mkdir -p dst/sbin dst/usr/lib
+          sudo rsync -aH --numeric-ids src/root/sbin/launchd dst/sbin/
+          sudo rsync -aH --numeric-ids src/root/usr/lib/dyld dst/usr/lib/
+          echo "-- sizes as written"
+          sudo stat -c '%s %n' dst/sbin/launchd dst/usr/lib/dyld
+          echo "-- de-PAC in place (as the real build does)"
+          sudo python3 "$GITHUB_WORKSPACE/tools/de-pac-arm64e.py" dst/sbin/launchd dst/usr/lib/dyld || echo DEPAC_FAILED
+          sudo umount dst
+
+          echo "-- remount read-only and verify"
+          mkdir -p verify
+          sudo mount -t hfsplus -o loop,ro,force test.img verify
+          sudo stat -c '%s %n' verify/sbin/launchd verify/usr/lib/dyld
+          sudo sha256sum verify/sbin/launchd verify/usr/lib/dyld | tee /mnt/work/hashes.dst
+          echo "-- first 32 bytes"
+          sudo head -c 32 verify/sbin/launchd | xxd
+          sudo head -c 32 verify/usr/lib/dyld | xxd
+          sudo umount verify
+          cat /mnt/work/hashes.src /mnt/work/hashes.dst
