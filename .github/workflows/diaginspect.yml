@@ -1,0 +1,64 @@
+name: diaginspect
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: rootfs release tag
+        default: "rootfs-23F84-49035474465"
+  push:
+    paths:
+      - ".github/workflows/diaginspect.yml"
+
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hfsprogs android-sdk-libsparse-utils
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe hfsplus
+          grep -qw hfsplus /proc/filesystems
+          sudo mkdir -p /mnt/img && sudo chown -R "$USER":"$USER" /mnt/img
+          df -h /mnt
+
+      - name: Download the published image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'rootfs-23F84-49035474465' }}
+        run: |
+          cd /mnt/img
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'ios26-root.simg.gz.part-*'
+          ls -l
+          cat ios26-root.simg.gz.part-* | gunzip -c | img2simg - /mnt/img/root.img 2>/dev/null || {
+            cat ios26-root.simg.gz.part-* | gunzip -c > /mnt/img/root.simg
+            simg2img /mnt/img/root.simg /mnt/img/root.img
+          }
+          ls -l /mnt/img
+          rm -f ios26-root.simg.gz.part-* /mnt/img/root.simg
+          df -h /mnt
+
+      - name: Inspect launchd / dyld / sh inside the image
+        run: |
+          cd /mnt/img
+          mkdir -p m
+          sudo mount -t hfsplus -o loop,ro,force root.img m
+          echo "-- the files the kernel actually execs"
+          for p in sbin/launchd usr/lib/dyld bin/sh usr/lib/libSystem.B.dylib \
+                   System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e \
+                   usr/appleinternal/sbin/launchd.development; do
+            sudo stat -c '%s %A %n' "m/$p" 2>/dev/null || echo "absent /$p"
+            sudo sh -c "head -c 32 'm/$p' 2>/dev/null | xxd | head -2" || true
+          done
+          echo "-- sha256 of the two we checked in CI"
+          sudo sha256sum m/sbin/launchd m/usr/lib/dyld 2>/dev/null
+          echo "expected launchd 985e62ba3a5c10dc5721c1f43c436349148818b960b5c46fd8ff5e8377a8ac15"
+          echo "-- zero-size files, total files"
+          sudo sh -c 'find m -type f -size 0 2>/dev/null | wc -l'
+          sudo sh -c 'find m -type f 2>/dev/null | wc -l'
+          echo "-- non-ASCII or odd names at top level"
+          sudo ls -la m | head -30
+          sudo umount m
