@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - ".github/workflows/diagcomp.yml"
+      - "tools/decmpfs-census.py"
 
 jobs:
   comp:
@@ -46,44 +47,10 @@ jobs:
             echo "===== $d"
             [[ -f $d ]] || { echo missing; continue; }
             if [[ $d == *.aea ]]; then ipsw fw aea "$d" -o . >/dev/null || continue; d=${d%.aea}; fi
-            mkdir -p mnt && sudo apfs-fuse "$d" mnt || { echo MOUNT_FAILED; continue; }
-            sudo python3 - mnt <<'PY'
-import os, struct, sys, collections
-root = sys.argv[1]
-hist = collections.Counter()
-zeros = 0
-files = 0
-examples = collections.defaultdict(list)
-for dp, dns, fns in os.walk(os.path.join(root, "root")):
-    for fn in fns:
-        p = os.path.join(dp, fn)
-        try:
-            st = os.lstat(p)
-        except OSError:
-            continue
-        if not os.path.isfile(p) or os.path.islink(p):
-            continue
-        files += 1
-        try:
-            blob = os.getxattr(p, "com.apple.decmpfs")
-        except OSError:
-            blob = None
-        if blob and len(blob) >= 8:
-            magic, typ = struct.unpack("<II", blob[:8])
-            hist[(hex(magic), typ)] += 1
-            if len(examples[typ]) < 5:
-                examples[typ].append((p[len(root):], st.st_size, len(blob)))
-        elif st.st_size == 0:
-            zeros += 1
-print("files", files, "zero-size-without-decmpfs", zeros)
-for k, v in hist.most_common(12):
-    print("decmpfs", k, "count", v)
-for typ, ex in sorted(examples.items()):
-    print("type", typ, "e.g.")
-    for e in ex:
-        print("   ", e)
-PY
-            echo "-- sample big binaries:"
+            mkdir -p mnt
+            sudo apfs-fuse "$d" mnt || { echo MOUNT_FAILED; continue; }
+            sudo python3 "$GITHUB_WORKSPACE/tools/decmpfs-census.py" mnt
+            echo "-- sample binaries:"
             for p in root/usr/lib/dyld root/sbin/launchd root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e root/usr/lib/libSystem.B.dylib; do
               sudo stat -c '%s %n' "mnt/$p" 2>/dev/null || echo "absent $p"
             done
