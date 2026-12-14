@@ -1,0 +1,88 @@
+name: diagcomp
+
+on:
+  workflow_dispatch:
+
+jobs:
+  comp:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host tools, apfs-fuse, ipsw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fuse3 libfuse3-dev cmake pkg-config zlib1g-dev libbz2-dev libssl-dev \
+            unzip attr rsync
+          git clone --recursive --depth 1 https://github.com/sgan81/apfs-fuse.git /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/dev/null
+          sudo install -m 0755 /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/apfs-fuse
+          gh release download v3.1.761 -R blacktop/ipsw \
+            -p "ipsw_3.1.761_linux_x86_64.tar.gz" -O /tmp/ipsw.tar.gz
+          mkdir -p /tmp/ipswbin && tar xzf /tmp/ipsw.tar.gz -C /tmp/ipswbin
+          sudo install -m 0755 /tmp/ipswbin/ipsw /usr/local/bin/ipsw
+
+      - name: Fetch IPSW parts
+        run: |
+          sudo mkdir -p /mnt/work && sudo chown -R "$USER":"$USER" /mnt/work
+          cd /mnt/work
+          curl -L --retry 5 --retry-delay 5 -o ipsw.zip \
+            "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/140-25381/6ABE5EEB-511D-4DF4-AB43-FE86D0A7718A/iPhone12,3,iPhone12,5_26.5.2_23F84_Restore.ipsw"
+          unzip -o -q ipsw.zip "*.dmg" "*.dmg.aea"
+          rm -f ipsw.zip
+          ls -l
+
+      - name: decmpfs census over OS / SystemOS / AppOS
+        run: |
+          cd /mnt/work
+          sudo chmod 666 /dev/fuse
+          for d in 094-55352-108.dmg.aea 094-55541-109.dmg.aea 094-54871-112.dmg; do
+            echo "===== $d"
+            [[ -f $d ]] || { echo missing; continue; }
+            if [[ $d == *.aea ]]; then ipsw fw aea "$d" -o . >/dev/null || continue; d=${d%.aea}; fi
+            mkdir -p mnt && sudo apfs-fuse "$d" mnt || { echo MOUNT_FAILED; continue; }
+            sudo python3 - mnt <<'PY'
+import os, struct, sys, collections
+root = sys.argv[1]
+hist = collections.Counter()
+zeros = 0
+files = 0
+examples = collections.defaultdict(list)
+for dp, dns, fns in os.walk(os.path.join(root, "root")):
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        files += 1
+        try:
+            blob = os.getxattr(p, "com.apple.decmpfs")
+        except OSError:
+            blob = None
+        if blob and len(blob) >= 8:
+            magic, typ = struct.unpack("<II", blob[:8])
+            hist[(hex(magic), typ)] += 1
+            if len(examples[typ]) < 5:
+                examples[typ].append((p[len(root):], st.st_size, len(blob)))
+        elif st.st_size == 0:
+            zeros += 1
+print("files", files, "zero-size-without-decmpfs", zeros)
+for k, v in hist.most_common(12):
+    print("decmpfs", k, "count", v)
+for typ, ex in sorted(examples.items()):
+    print("type", typ, "e.g.")
+    for e in ex:
+        print("   ", e)
+PY
+            echo "-- sample big binaries:"
+            for p in root/usr/lib/dyld root/sbin/launchd root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e root/usr/lib/libSystem.B.dylib; do
+              sudo stat -c '%s %n' "mnt/$p" 2>/dev/null || echo "absent $p"
+            done
+            sudo umount mnt || sudo fusermount -u mnt || true
+          done
