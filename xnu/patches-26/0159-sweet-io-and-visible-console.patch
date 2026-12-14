@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index fb1aed6..52edae8 100644
+index fb1aed6..7c853c3 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
 @@ -122,6 +122,7 @@ static struct {
@@ -49,18 +49,17 @@ index fb1aed6..52edae8 100644
  	lck_mtx_unlock(&sweet_ufs_lock);
  	buf_unmap(bp);
  
-@@ -526,7 +532,10 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+@@ -526,7 +532,9 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  			return 0;
  		}
  		lck_mtx_lock(&sweet_ufs_lock);
-+		lck_mtx_lock(&sweet_ufs_lock);
 +		su.inio = true;
  		int error = ufs_sync_cache();
 +		su.inio = false;
  		lck_mtx_unlock(&sweet_ufs_lock);
  		return error;
  	}
-@@ -648,6 +657,7 @@ sweet_ufs_init(void)
+@@ -648,6 +656,7 @@ sweet_ufs_init(void)
  	    su.dma_pa, ufs_rd(REG_HCE), ufs_rd(REG_HCS), ufs_rd(REG_UTRLDBR));
  
  	lck_mtx_lock(&sweet_ufs_lock);
@@ -68,7 +67,7 @@ index fb1aed6..52edae8 100644
  	error = ufs_take_over_host();
  	sweet_trace("SWEET UFS: host takeover err=%d (hce 0x%x hcs 0x%x)\n",
  	    error, ufs_rd(REG_HCE), ufs_rd(REG_HCS));
-@@ -660,6 +670,7 @@ sweet_ufs_init(void)
+@@ -660,6 +669,7 @@ sweet_ufs_init(void)
  	if (!error) {
  		error = ufs_find_partition(want);
  	}
@@ -76,7 +75,7 @@ index fb1aed6..52edae8 100644
  	lck_mtx_unlock(&sweet_ufs_lock);
  	if (error) {
  		return error;
-@@ -929,13 +940,17 @@ sweet_log_flush(bool may_sleep)
+@@ -929,13 +939,17 @@ sweet_log_flush(bool may_sleep)
  	uint64_t pos;
  	int error = 0;
  
@@ -95,7 +94,7 @@ index fb1aed6..52edae8 100644
  	} else if (!lck_mtx_try_lock(&sweet_ufs_lock)) {
  		return 0;
  	}
-@@ -961,6 +976,7 @@ sweet_log_flush(bool may_sleep)
+@@ -961,6 +975,7 @@ sweet_log_flush(bool may_sleep)
  	if (!error) {
  		error = ufs_sync_cache();
  	}
@@ -103,7 +102,7 @@ index fb1aed6..52edae8 100644
  	lck_mtx_unlock(&sweet_ufs_lock);
  	if (!error) {
  		sweet_log_flushed = total;
-@@ -974,7 +990,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -974,7 +989,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
  	sweet_trace("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
  	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, su.first_block + su.nblocks - SWEET_LOG_BLOCKS);
  	for (;;) {
@@ -113,7 +112,7 @@ index fb1aed6..52edae8 100644
  		if (error) {
  			sweet_trace("SWEET LOG: write failed (%d), stopping\n", error);
  			return;
-@@ -1010,7 +1028,9 @@ sweet_log_start(void)
+@@ -1010,7 +1027,9 @@ sweet_log_start(void)
  	uint32_t on = 1;
  	thread_t thread;
  
@@ -123,7 +122,7 @@ index fb1aed6..52edae8 100644
  	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
  		return;
  	}
-@@ -1018,7 +1038,10 @@ sweet_log_start(void)
+@@ -1018,7 +1037,10 @@ sweet_log_start(void)
  	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
  		sweet_log_secs = SWEET_LOG_SECS;
  	}
@@ -165,3 +164,59 @@ index af25f44..2164b73 100644
  
  	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
  
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index c4977a0..5803b68 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -610,6 +610,25 @@ arm_init(
+ 	if (serial_exists) {
+ 		sweet_early_disable();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * SWEET: the only console on this board is the panel framebuffer
++	 * (pexpert/arm/pe_serial.c "sweet-fbcon"). serial_init() has just
++	 * brought it up and painted it black, and the block below only turns
++	 * the console on when the boot-arg "serial" asks for SERIALMODE_OUTPUT.
++	 * The payload cmdline carries serial=0, so the screen went black at
++	 * exactly this point and every later kprintf was invisible. Turn the
++	 * console on unconditionally: with no UART in the device tree, fbcon is
++	 * the only registered device, so this cannot stream to a dead port.
++	 */
++	if (serial_exists) {
++		extern bool serial_console_enabled;
++		extern int switch_to_serial_console(void);
++		serial_console_enabled = true;
++		(void)switch_to_serial_console();
++		disableConsoleOutput = FALSE;
++	}
++#endif
+ 
+ 	serialmode = 0;
+ 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index 5322c83..7450ca2 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -52,15 +52,15 @@
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
+ 
+ /*
+- * Realme X2 Pro (RMX1931 / samurai): splash framebuffer ABL scans out
+- * (cont_splash_region @ 0x9d000000, Samsung SOFEF03F-M 1080x2400 cmd-mode
+- * panel, 4320-byte rows). SWEET_EARLY_FB_BLOCK_PA is the 32MB L2 block
+- * [0x9c000000, 0x9e000000) mapped Device-GRE holding it.
++ * vivo NEX 3 (PD1923 / V1923A): the ABL splash the SDE scans out lives at
++ * 0x9c000000 (read back from the pipe register +0x14, 1080x2340, 4320-byte
++ * rows). SWEET_EARLY_FB_BLOCK_PA is the 32MB L2 block [0x9c000000,
++ * 0x9e000000) mapped Device-GRE holding it.
+  */
+-#define SWEET_EARLY_FB_PA         0x9d000000
++#define SWEET_EARLY_FB_PA         0x9c000000
+ #define SWEET_EARLY_FB_BLOCK_PA   0x9c000000
+ #define SWEET_EARLY_FB_WIDTH      1080
+-#define SWEET_EARLY_FB_HEIGHT     2400
++#define SWEET_EARLY_FB_HEIGHT     2340
+ #define SWEET_EARLY_FB_STRIDE     4320
+ 
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
