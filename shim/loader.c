@@ -168,6 +168,22 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	log_printf("loader: v%u phys %lx size %lx virt %lx entry %lx\n", p->version,
 		   p->phys_base, p->mem_size, p->virt_base, p->entry_va);
 
+	/* Fingerprint the payload we are about to run, and echo the boot-args it
+	 * carries: this is the only way to tell from the next boot's screen
+	 * whether the boot image we flashed is the one that actually booted. */
+	{
+		const unsigned char *q = (const unsigned char *)rd_start;
+		uint64_t n = rd_end - rd_start;
+		uint32_t crc = 0xffffffffu;
+		for (uint64_t i = 0; i < n; i++) {
+			crc ^= q[i];
+			for (int b = 0; b < 8; b++)
+				crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1)));
+		}
+		log_printf("loader: payload len %lx crc %x\n", (uint64_t)n, ~crc);
+		log_printf("loader: args %s\n", p_cmdline);
+	}
+
 	/* The payload must not overlap where the kernel goes. */
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
 		return "ramdisk overlaps kernel memory";

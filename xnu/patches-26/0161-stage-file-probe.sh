@@ -24,7 +24,7 @@ sweet_probe_file(const char *path, off_t off)
 	int err, resid = 0;
 	char buf[16];
 	vfs_context_t ctx = vfs_context_current();
-	cred_t *cr = vfs_context_ucred(ctx);
+	kauth_cred_t cr = vfs_context_ucred(ctx);
 
 	err = vnode_lookup(path, 0, &vp, ctx);
 	if (err) {
@@ -55,7 +55,10 @@ assert s.count(anchor2) == 1, "load_init_program anchor not unique"
 s = s.replace(anchor2, anchor2 + """	/* What do file data reads actually return at this point? */
 	sweet_probe_file("/sbin/launchd", 0);
 	sweet_probe_file("/sbin/launchd", 4096);
+	sweet_probe_file("/sbin/launchd", 65536);
+	sweet_probe_file("/sbin/launchd", 600000);
 	sweet_probe_file("/usr/lib/dyld", 0);
+	sweet_probe_file("/usr/lib/dyld", 4096);
 	sweet_probe_file("/System/Library/CoreServices/SystemVersion.plist", 0);
 	sweet_probe_file("/private/var/keybags/systembag.kb", 0);
 """, 1)

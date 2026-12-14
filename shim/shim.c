@@ -55,6 +55,7 @@ static volatile int in_exception;
 
 static void pstore_save_log(void)
 {
+#if 0	/* 0xb7fc0000 is the RMX1931 ramoops window; PD1923 does not own it */
 	volatile uint32_t *hdr = (volatile uint32_t *)PSTORE_PMSG_BASE;
 	volatile uint8_t *dst = (volatile uint8_t *)(PSTORE_PMSG_BASE + 12UL);
 	uint32_t n = log_len < PSTORE_PMSG_CAP ? log_len : PSTORE_PMSG_CAP;
@@ -63,6 +64,7 @@ static void pstore_save_log(void)
 	hdr[0] = PSTORE_MAGIC;
 	hdr[1] = n;
 	hdr[2] = n;
+#endif
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -375,7 +377,7 @@ static void save_before_jump(void)
 
 void shim_main(uintptr_t dtb)
 {
-	log_printf("PD1923 SHIM probe v1 t=%lu\n", ticks_now());
+	log_printf("PD1923 SHIM probe D0 t=%lu\n", ticks_now());
 	log_cpu(dtb);
 	int spmi_ok = !spmi_init();
 	if (spmi_ok) {
@@ -409,17 +411,29 @@ void shim_main(uintptr_t dtb)
 	sde_probe();
 	uintptr_t sfb = sde.pipe ? rd32(sde.pipe + 0x14) : 0;
 	uint32_t sstride = sde.pipe ? rd32(sde.pipe + 0x24) & 0xffff : 0;
-	if (!con_init(sfb, sstride)) {
+	int con2 = !con_init(sfb, sstride);
+	if (con2) {
 		sde_autorefresh(1);
 		/* Two passes so the camera can catch a missed page, then carry
 		 * on and boot the payload: the NEXT boot shows this run's log. */
-		for (int pass = 0; pass < 2; pass++) {
-			showlog_run(ufs_ok);
-		}
+		/* ONE pass, short page delay: the panel phase must stay well
+		 * inside the ~75 s window before the SoC resets us. */
+		showlog_run(ufs_ok);
+		/* Ladder: how far past the log pages do we actually get? */
+		con_clear(0xff205010);
+		con_str("X1 before save", "ufs up");
+		delay_ms(3000);
 	}
 	/* fall through: boot the XNU payload (no reset) */
 #endif
 	save_log("ufs up");
+#ifdef SHIM_SHOWLOG
+	if (con2) {
+		con_clear(0xff205010);
+		con_str("X2 after save ok", "sde+display next");
+		delay_ms(3000);
+	}
+#endif
 #ifdef SHIM_SMMUPROBE
 	wdt_arm(20);
 	smmuprobe_run();

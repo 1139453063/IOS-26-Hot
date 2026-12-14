@@ -83,11 +83,11 @@ static void show_shim_log(void)
 {
 	for (uint32_t i = 0; i < UFS_SCRATCH_BLOCKS; i += 16)
 		if (ufs_scratch_read(i, 16, text + i * BLOCK)) {
-			show("SHIMLOG read err", "", 0, 0xff400000);
+			show("SHIMD10 read err", "", 0, 0xff400000);
 			return;
 		}
 	text_len = printable_len(text, sizeof(text));
-	show("SHIMLOG", text, text_len, 0xff102040);
+	show("SHIMD10", text, text_len, 0xff102040);
 }
 
 static void show_xnu_log(void)
@@ -266,7 +266,7 @@ static void show_ufstest(void)
 void showlog_run(int ufs_ok)
 {
 	if (!ufs_ok) {
-		show("SHOWLOG no UFS", "", 0, 0xff400000);
+		show("SHOWD10 no UFS", "", 0, 0xff400000);
 		return;
 	}
 	show_shim_log();
@@ -288,6 +288,6 @@ void showlog_run(int ufs_ok)
 	show_ufstest();
 	show_xnu_log();
 	con_clear(0xff004000);
-	con_text("SHOWLOG done", 12, YELLOW);
+	con_text("SHOWD10 done", 12, YELLOW);
 	delay_ms(SHOWLOG_PAGE_MS);
 }
