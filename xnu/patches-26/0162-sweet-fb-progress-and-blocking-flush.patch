@@ -1,0 +1,126 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index de1a86f..b973320 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1096,6 +1096,48 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * On-screen progress: one 56x56 square per checkpoint, painted straight into
++ * the framebuffer the panel is already scanning out (PA 0x9c00000, 1080x2340,
++ * 4320-byte rows). This channel cannot be lost: it needs no UFS, no lock and
++ * no thread, so a kernel that dies anywhere after bsd_init() was entered
++ * still leaves the number of squares it reached on the panel.
++ */
++#define SWEET_FB_PA      0x9c000000ULL
++#define SWEET_FB_ROWS    2340u
++#define SWEET_FB_ROWB    0x10e0u
++#define SWEET_FB_PITCH   (SWEET_FB_ROWB / 4u)
++
++static volatile uint32_t *sweet_fb_pixels;
++static int sweet_fb_slot;
++
++static void
++sweet_fb_mark(void)
++{
++	if (sweet_fb_slot >= 24) {
++		return;
++	}
++	sweet_fb_slot++;
++	if (sweet_fb_pixels == NULL) {
++		vm_offset_t m = ml_io_map((vm_offset_t)SWEET_FB_PA,
++		    (vm_size_t)SWEET_FB_ROWB * SWEET_FB_ROWS);
++		if (!m) {
++			return;
++		}
++		sweet_fb_pixels = (volatile uint32_t *)m;
++	}
++	uint32_t n = (uint32_t)(sweet_fb_slot - 1);
++	uint32_t x0 = 48u + (n % 12u) * 64u;
++	uint32_t y0 = 1880u + (n / 12u) * 80u;
++	for (uint32_t y = 0; y < 56u; y++) {
++		volatile uint32_t *row = sweet_fb_pixels + (y0 + y) * SWEET_FB_PITCH + x0;
++		for (uint32_t x = 0; x < 56u; x++) {
++			row[x] = 0xff00ff00u;
++		}
++	}
++	__builtin_arm_dsb(0xf);
++}
++
+ /*
+  * Push the ring out from the caller's own thread, right here. Every call
+  * overwrites the same one-block cursor, so whatever the shim finds on the
+@@ -1107,9 +1149,10 @@ void sweet_log_mark(const char *tag);
+ void
+ sweet_log_mark(const char *tag)
+ {
++	sweet_fb_mark();
+ 	sweet_trace("MARK %s\n", tag);
+ 	sweet_log_publish();
+-	(void)sweet_log_flush(false);
++	(void)sweet_log_flush(true);    /* blocking: a checkpoint must reach disk */
+ }
+ 
+ /*
+@@ -1126,27 +1169,19 @@ sweet_log_stage(const char *tag)
+ 	uint64_t base;
+ 	int error;
+ 
++	sweet_fb_mark();
+ 	sweet_trace("STAGE %s\n", tag);
+ 	sweet_log_publish();
+ 	if (!su.ready || !su.writable) {
+ 		return;
+ 	}
+-	if (!lck_mtx_try_lock(&sweet_ufs_lock)) {
+-		return;                         /* someone else's I/O is in flight */
+-	}
+-	bounce = (void *)(su.dma + DMA_BOUNCE);
+-	base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+-	memcpy(bounce, sweet_cursor_buf, UFS_BLOCK);
+-	error = ufs_write_blocks(base - 1, 1);
+-	if (!error) {
+-		sweet_log_flushes++;
+-		sweet_log_err = 0;
+-	} else {
+-		sweet_log_err = (uint32_t)error;
+-		sweet_log_err_lba = base - 1;
+-		(void)ufs_sync_cache();
+-	}
+-	lck_mtx_unlock(&sweet_ufs_lock);
++	/* Blocking on purpose: a checkpoint that cannot take the lock has been
++	 * silently dropped four builds in a row, which is how a hang in here
++	 * turned into "nothing was ever written". */
++	(void)sweet_log_flush(true);
++	(void)bounce;
++	(void)base;
++	(void)error;
+ }
+ /* Wake the log thread and give it time to write the ring (exit path, before a panic). */
+ void sweet_log_flush_now(void);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index b8f327a..268130c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -520,15 +520,14 @@ bsd_init(void)
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	/*
+-	 * Bring the UFS controller up on the very first instruction: from here
+-	 * on every checkpoint below lands in the cursor block even when the boot
+-	 * dies before the BSD root device is registered, which used to be a
+-	 * completely silent failure (the console never got as far as graphics).
++	 * First checkpoint of bsd_init(). It paints square 1 on the panel, so a
++	 * boot that dies anywhere below still says how far it got. The UFS
++	 * controller stays where it always worked (sweet_ufs_init, from
++	 * IOFindBSDRoot): starting it here is what made the boot die before it
++	 * could write anything at all.
+ 	 */
+ 	{
+-		extern int sweet_ufs_early_init(void);
+ 		extern void sweet_log_stage(const char *tag);
+-		(void)sweet_ufs_early_init();
+ 		sweet_log_stage("bsd-init-enter");
+ 	}
+ #endif
