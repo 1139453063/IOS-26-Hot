@@ -139,5 +139,6 @@ exc_common:
 	.text
 	.globl shim_image_end
 shim_image_end:
-	adr	x0, _end
+	adrp	x0, _end
+	add	x0, x0, :lo12:_end
 	ret

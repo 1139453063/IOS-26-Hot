@@ -215,6 +215,54 @@ static void show_rescue(void)
 	show("RESCUE", text, text_len, 0xff001040);
 }
 
+/* Write self-test. The kernel has never put a single block at the end of
+ * userdata, and every board that logs from XNU depends on that write path, so
+ * prove it from the shim, where the SCSI result can actually be printed:
+ * build a cursor block, write it to scratch block 62 (63 stays the kernel's),
+ * read it back with a fresh command and compare. wr/rd are 0 on success or the
+ * negated scsi() stage: -1 timed out, -(0x100|ocs), -3 bad UPIU,
+ * -(0x200|asc<<8|ascq). */
+static void show_ufstest(void)
+{
+	static char wblock[BLOCK] __attribute__((aligned(4096)));
+	static char rblock[BLOCK] __attribute__((aligned(4096)));
+	static const char magic[8] = { 'S', 'W', 'E', 'E', 'T', 'C', 'U', 'R' };
+	static const char tag[] = "SHIMTEST WRITE OK";
+	static const char hex[] = "0123456789abcdef";
+	const unsigned taglen = sizeof(tag) - 1;
+	unsigned idx = UFS_SCRATCH_BLOCKS - 2;
+	char msg[192], *p;
+	unsigned i;
+
+	vzero(wblock, BLOCK);
+	struct sweet_cursor *w = (struct sweet_cursor *)wblock;
+	vcopy(w->magic, magic, 8);
+	w->seq = 0x51;
+	w->total = 0x51;
+	w->bytes = taglen;
+	vcopy(w->data, tag, taglen);
+
+	int wrc = ufs_scratch_write(idx, 1, wblock);
+	int rrc = ufs_scratch_read(idx, 1, rblock);
+
+	struct sweet_cursor *r = (struct sweet_cursor *)rblock;
+	int match = rrc == 0 && cur_magic_ok(r->magic) && r->bytes == taglen;
+	for (i = 0; match && i < taglen; i++)
+		if (r->data[i] != tag[i])
+			match = 0;
+
+	p = msg + fmt_snprintf(msg, sizeof(msg), "wr %d rd %d match %d\n", wrc, rrc, match);
+	for (i = 0; i < 16; i++) {
+		*p++ = hex[(uint8_t)rblock[i] >> 4];
+		*p++ = hex[(uint8_t)rblock[i] & 15];
+		*p++ = ' ';
+	}
+	*p++ = '\n';
+	for (i = 0; i < taglen && i < sizeof(r->data); i++)
+		*p++ = (char)r->data[i];
+	show("UFSTEST", msg, (unsigned)(p - msg), 0xff002060);
+}
+
 void showlog_run(int ufs_ok)
 {
 	if (!ufs_ok) {
@@ -237,6 +285,7 @@ void showlog_run(int ufs_ok)
 			show_cursor("DISKCUR", text);
 		}
 	}
+	show_ufstest();
 	show_xnu_log();
 	con_clear(0xff004000);
 	con_text("SHOWLOG done", 12, YELLOW);
