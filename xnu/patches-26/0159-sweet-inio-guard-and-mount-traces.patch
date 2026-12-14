@@ -1,0 +1,167 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index fb1aed6..52edae8 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -122,6 +122,7 @@ static struct {
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
++	bool inio;                              /* this thread holds sweet_ufs_lock */
+ } su;
+ 
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+@@ -412,6 +413,7 @@ ufs_take_over_host(void)
+ static int
+ sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
++	sweet_trace("OPEN flags=%d ready=%d writable=%d\n", flags, su.ready, su.writable);
+ 	if (!su.ready) {
+ 		return ENXIO;
+ 	}
+@@ -435,6 +437,7 @@ sweet_ufs_strategy(buf_t bp)
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
++	sweet_trace("STRAT rd=%d off=%llu cnt=%u\n", rd, off, count);
+ 	buf_setresid(bp, count);
+ 	if (!rd && !su.writable) {
+ 		error = EROFS;
+@@ -447,12 +450,14 @@ sweet_ufs_strategy(buf_t bp)
+ 	if (count == 0) {
+ 		goto done;
+ 	}
++	sweet_trace("STRAT map\n");
+ 	if (buf_map(bp, &vaddr)) {
+ 		error = EIO;
+ 		goto done;
+ 	}
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
++	su.inio = true;
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint64_t lba = pos / UFS_BLOCK;
+@@ -481,6 +486,7 @@ sweet_ufs_strategy(buf_t bp)
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
++	su.inio = false;
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	buf_unmap(bp);
+ 
+@@ -526,7 +532,10 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 			return 0;
+ 		}
+ 		lck_mtx_lock(&sweet_ufs_lock);
++		lck_mtx_lock(&sweet_ufs_lock);
++		su.inio = true;
+ 		int error = ufs_sync_cache();
++		su.inio = false;
+ 		lck_mtx_unlock(&sweet_ufs_lock);
+ 		return error;
+ 	}
+@@ -648,6 +657,7 @@ sweet_ufs_init(void)
+ 	    su.dma_pa, ufs_rd(REG_HCE), ufs_rd(REG_HCS), ufs_rd(REG_UTRLDBR));
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
++	su.inio = true;
+ 	error = ufs_take_over_host();
+ 	sweet_trace("SWEET UFS: host takeover err=%d (hce 0x%x hcs 0x%x)\n",
+ 	    error, ufs_rd(REG_HCE), ufs_rd(REG_HCS));
+@@ -660,6 +670,7 @@ sweet_ufs_init(void)
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++	su.inio = false;
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
+ 		return error;
+@@ -929,13 +940,17 @@ sweet_log_flush(bool may_sleep)
+ 	uint64_t pos;
+ 	int error = 0;
+ 
+-	if (!su.ready || !su.writable || total == sweet_log_flushed) {
++	if (!su.ready || !su.writable || su.inio || total == sweet_log_flushed) {
++		/* su.inio: this thread is inside the UFS command path, holding the
++		 * lock. Recursive acquisition of a plain mutex is a panic, so a trace
++		 * from in there must never reach the disk writer. */
+ 		return 0;
+ 	}
+ 	pos = total - sweet_log_flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : sweet_log_flushed;
+ 
+ 	if (may_sleep) {
+ 		lck_mtx_lock(&sweet_ufs_lock);
++		su.inio = true;
+ 	} else if (!lck_mtx_try_lock(&sweet_ufs_lock)) {
+ 		return 0;
+ 	}
+@@ -961,6 +976,7 @@ sweet_log_flush(bool may_sleep)
+ 	if (!error) {
+ 		error = ufs_sync_cache();
+ 	}
++	su.inio = false;
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (!error) {
+ 		sweet_log_flushed = total;
+@@ -974,7 +990,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	sweet_trace("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, su.first_block + su.nblocks - SWEET_LOG_BLOCKS);
+ 	for (;;) {
++		sweet_trace("LT tick\n");
+ 		int error = sweet_log_flush(true);
++		sweet_trace("LT flush %d\n", error);
+ 		if (error) {
+ 			sweet_trace("SWEET LOG: write failed (%d), stopping\n", error);
+ 			return;
+@@ -1010,7 +1028,9 @@ sweet_log_start(void)
+ 	uint32_t on = 1;
+ 	thread_t thread;
+ 
++	sweet_trace("LS enter\n");
+ 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
++	sweet_trace("LS on=%u writable=%u blocks=%llu\n", on, su.writable, su.nblocks);
+ 	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
+ 		return;
+ 	}
+@@ -1018,7 +1038,10 @@ sweet_log_start(void)
+ 	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
+ 		sweet_log_secs = SWEET_LOG_SECS;
+ 	}
+-	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
++	sweet_trace("LS starting thread\n");
++	int lsrc = kernel_thread_start(sweet_log_thread, NULL, &thread);
++	sweet_trace("LS thread rc=%d\n", lsrc);
++	if (lsrc == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ 	if (PE_parse_boot_argn("sweethb", &on, sizeof(on)) && on) {
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index af25f44..2164b73 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -923,7 +923,13 @@ bsd_init(void)
+ #endif
+ 
+ 		bsd_init_kprintf("vfs_mountroot\n");
+-		if (0 == (err = vfs_mountroot())) {
++		{
++			extern void sweet_trace(const char *fmt, ...);
++			sweet_trace("BSD mountroot enter\n");
++			err = vfs_mountroot();
++			sweet_trace("BSD mountroot rc=%d\n", err);
++		}
++		if (0 == err) {
+ 			break;
+ 		}
+ 		rootdevice[0] = '\0';
+@@ -944,6 +950,10 @@ bsd_init(void)
+ 	}
+ 
+ 	IOSecureBSDRoot(rootdevice);
++	{
++		extern void sweet_trace(const char *fmt, ...);
++		sweet_trace("BSD mounted root device '%s'\n", rootdevice);
++	}
+ 
+ 	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
+ 
