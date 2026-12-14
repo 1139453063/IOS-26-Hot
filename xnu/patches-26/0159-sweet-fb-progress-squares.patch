@@ -1,8 +1,16 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index fb1aed6..9f231e3 100644
+index fb1aed6..5b12484 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -629,6 +629,7 @@ sweet_ufs_init(void)
+@@ -43,6 +43,7 @@
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++void sweet_fb_mark(void);    /* progress squares on the physical panel */
+ /* osfmk/arm/cpu_data.h, not exported to the BSD layer */
+ extern int get_preemption_level(void);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -629,6 +630,7 @@ sweet_ufs_init(void)
  	su.cache = (cache == 1);
  	su.wait = (wait == 1);
  
@@ -10,7 +18,7 @@ index fb1aed6..9f231e3 100644
  	sweet_trace("SWEET UFS: init enter (reg 0x%lx/0x%lx)\n",
  	    (unsigned long)reg[0], (unsigned long)reg[1]);
  	su.regs = ml_io_map(reg[0], reg[1]);
-@@ -683,8 +684,10 @@ sweet_ufs_init(void)
+@@ -683,8 +685,10 @@ sweet_ufs_init(void)
  	sweet_trace("SWEET UFS: lun %u first 0x%llx blocks %llu writable %d\n",
  	    su.lun, su.first_block, su.nblocks, su.writable);
  	sweet_trace("SWEET UFS: step log_start\n");
@@ -21,7 +29,7 @@ index fb1aed6..9f231e3 100644
  
  	/*
  	 * SWEET bring-up: the auxiliary device drivers only ever run from here,
-@@ -721,6 +724,50 @@ sweet_ufs_init(void)
+@@ -721,6 +725,48 @@ sweet_ufs_init(void)
  	return 0;
  }
  
@@ -67,12 +75,10 @@ index fb1aed6..9f231e3 100644
 +	__builtin_arm_dsb(0xf);
 +}
 +
-+void sweet_fb_mark(void);
-+
  /*
   * Persistent console log ("sweetlog"). Filming the phone screen is the only
   * other way to see the console, so every character that reaches the
-@@ -792,6 +839,7 @@ sweet_log_mirror_start(void)
+@@ -792,6 +838,7 @@ sweet_log_mirror_start(void)
  	}
  	volatile struct sweet_mirror_header *h = (volatile struct sweet_mirror_header *)m;
  	volatile char *r = (volatile char *)(m + 0x1000);
