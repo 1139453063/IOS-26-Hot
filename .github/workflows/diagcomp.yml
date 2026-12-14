@@ -2,6 +2,9 @@ name: diagcomp
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/diagcomp.yml"
 
 jobs:
   comp:
