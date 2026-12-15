@@ -86,6 +86,11 @@ jobs:
               '        for PATCH in "${SWEET_PATCH_DIR}"/*.patch; do\n'
               '            running "Applying sweet patch: ${PATCH}"\n'
               '            git apply --verbose "$PATCH"\n'
+              '        done\n'
+              '        for HOOK in "${SWEET_PATCH_DIR}"/*.post.py; do\n'
+              '            [ -e "$HOOK" ] || continue\n'
+              '            running "Running sweet post hook: ${HOOK}"\n'
+              '            python3 "$HOOK"\n'
               '        done'
           )
           assert old_patches in s, "Failed to find patch loop in dxb/build.sh"
