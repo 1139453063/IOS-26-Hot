@@ -62,6 +62,8 @@ jobs:
           sudo ls -la m | head -30
           sudo umount m
 
+      - uses: actions/checkout@v4
+
       - name: Correlate k22 PATD read-zero LBAs with image blocks
         run: |
           python3 tools/patblockcheck.py /mnt/img/root.img
