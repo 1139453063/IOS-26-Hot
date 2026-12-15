@@ -35,11 +35,12 @@
  				error = ufs_write_blocks(su.first_block + lba, blocks);
  			}
  		}
-@@ -648,6 +658,10 @@
+@@ -648,6 +658,11 @@
  	 * stale lines after a DMA read, which made file data read back as zeros
  	 * while the device had actually delivered the right bytes.
  	 */
-+	if (kmem_alloc(kernel_map, &su.stage, BOUNCE_SIZE) != KERN_SUCCESS) {
++	if (kmem_alloc(kernel_map, &su.stage, BOUNCE_SIZE,
++	    KMA_DATA | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		sweet_trace("SWEET UFS: no staging buffer\n");
 +		return ENOMEM;
 +	}
