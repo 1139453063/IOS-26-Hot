@@ -1,0 +1,97 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -125,6 +125,8 @@
+ 	bool ready;
+ } su;
+ 
++bool sweet_show = true;                 /* mirror init traces to the console */
++
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+ 
+@@ -153,14 +155,43 @@
+ }
+ 
+ /*
++ * Build the UTRD/UCD in ordinary cacheable memory and copy them across with
++ * 32-bit accesses only: device memory (ml_io_map) faults on unaligned or
++ * narrow-but-misaligned accesses, and clang happily turns memcpy/bzero over
++ * these structures into 16-byte stores at an offset that violates that.
++ */
++static struct utrd ufs_utrd;
++static struct ucd ufs_ucd;
++
++static void
++dma_out(void *dst_io, const void *src, size_t len)
++{
++	volatile uint32_t *d = (volatile uint32_t *)dst_io;
++	const uint32_t *s = (const uint32_t *)src;
++	for (size_t i = 0; i < len / 4; i++) {
++		d[i] = s[i];
++	}
++}
++
++static void
++dma_in(void *dst, const void *src_io, size_t len)
++{
++	uint32_t *d = (uint32_t *)dst;
++	const volatile uint32_t *s = (const volatile uint32_t *)src_io;
++	for (size_t i = 0; i < len / 4; i++) {
++		d[i] = s[i];
++	}
++}
++
++/*
+  * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+  * (to the device when write is set). Returns 0 or an errno.
+  */
+ static int
+ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ {
+-	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+-	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	struct utrd *utrd = &ufs_utrd;
++	struct ucd *ucd = &ufs_ucd;
+ 	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
+ 
+ 	assert(len <= BOUNCE_SIZE);
+@@ -201,6 +232,10 @@
+ 		utrd->prdt = (1024u / 4) << 16 | n;
+ 	}
+ 
++	/* Hand the descriptors to the host: aligned 32-bit stores only. */
++	dma_out((void *)(su.dma + DMA_UTRL), utrd, sizeof(*utrd));
++	dma_out((void *)(su.dma + DMA_UCD), ucd, sizeof(*ucd));
++
+ 	if (su.cache) {
+ 		dma_clean(DMA_UTRL, sizeof(*utrd));
+ 		dma_clean(DMA_UCD, 16 + cdb_len);
+@@ -270,6 +305,9 @@
+ 		dma_sync(DMA_BOUNCE, len);
+ 	}
+ 
++	dma_in(utrd, (const void *)(su.dma + DMA_UTRL), sizeof(*utrd));
++	dma_in(ucd, (const void *)(su.dma + DMA_UCD), sizeof(*ucd));
++
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+ 	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
+ 		sweet_trace("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+@@ -718,6 +756,7 @@
+ 	 * itself is proven they are opt-in (ufsaux=1), so a hang in one of them
+ 	 * cannot be mistaken for a hang of the mount.
+ 	 */
++	sweet_show = false;                 /* the driver is up: stop mirroring */
+ 	uint32_t aux = 0;
+ 	PE_parse_boot_argn("ufsaux", &aux, sizeof(aux));
+ 	if (!aux) {
+@@ -894,6 +933,10 @@
+ 		if (n > (int)sizeof(buf) - 1) {
+ 			n = (int)sizeof(buf) - 1;
+ 		}
++		extern bool sweet_show;
++		if (sweet_show) {
++			printf("%s", buf);
++		}
+ 		sweet_log_append(buf, n);
+ 		/* Push it to UFS right away: whoever prints is alive, so the log
+ 		 * can never fall behind the last thing we actually executed. */
