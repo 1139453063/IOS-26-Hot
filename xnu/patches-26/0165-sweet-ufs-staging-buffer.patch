@@ -1,0 +1,48 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -111,6 +111,7 @@
+ static struct {
+ 	vm_offset_t regs;
+ 	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
++	vm_offset_t stage;                      /* cacheable copy target for the caller */
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+ 	uint8_t tag;
+@@ -463,7 +464,10 @@
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
+-				memcpy(vaddr + done, (const char *)bounce + skip, want);
++				/* The bounce window is device memory: aligned, whole blocks. */
++				bcopy((const void *)bounce, (void *)su.stage,
++				    (size_t)blocks * UFS_BLOCK);
++				memcpy(vaddr + done, (const char *)su.stage + skip, want);
+ 			}
+ 		} else {
+ 			/* Partial device blocks at either end: read, merge, write back. */
+@@ -471,7 +475,13 @@
+ 				error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			}
+ 			if (!error) {
+-				memcpy((char *)bounce + skip, vaddr + done, want);
++				if (skip || (want % UFS_BLOCK)) {
++					bcopy((const void *)bounce, (void *)su.stage,
++					    (size_t)blocks * UFS_BLOCK);
++				}
++				memcpy((char *)su.stage + skip, vaddr + done, want);
++				bcopy((const void *)su.stage, (void *)bounce,
++				    (size_t)blocks * UFS_BLOCK);
+ 				error = ufs_write_blocks(su.first_block + lba, blocks);
+ 			}
+ 		}
+@@ -648,6 +658,10 @@
+ 	 * stale lines after a DMA read, which made file data read back as zeros
+ 	 * while the device had actually delivered the right bytes.
+ 	 */
++	if (kmem_alloc(kernel_map, &su.stage, BOUNCE_SIZE) != KERN_SUCCESS) {
++		sweet_trace("SWEET UFS: no staging buffer\n");
++		return ENOMEM;
++	}
+ 	su.dma = ml_io_map(su.dma_pa, DMA_SIZE);
+ 	if (!su.dma) {
+ 		sweet_trace("SWEET UFS: no uncached window for the DMA block\n");
