@@ -202,6 +202,22 @@ else:
 """, 1)
 
     # 4. dump helper + call
+    # 4a. forward declaration for the early capture (defined after the header struct)
+    fwd_anchor = "static void sweet_log_start(void);\n"
+    if s.count(fwd_anchor) != 1:
+        print(f"0175: sweet_log_start decl anchor count={s.count(fwd_anchor)}")
+        sys.exit(1)
+    s = s.replace(fwd_anchor, "static void sweet_capture_prev_log(void);\n" + fwd_anchor, 1)
+
+    # 4b. snapshot the previous boot's log tail BEFORE this boot's first flush
+    # (the first sweet_trace after su.ready=1 rewrites the on-disk header).
+    ready_anchor = "\tsu.writable = (rw != 0);\n\tsu.ready = true;\n"
+    if s.count(ready_anchor) != 1:
+        print(f"0175: su.ready anchor count={s.count(ready_anchor)}")
+        sys.exit(1)
+    s = s.replace(ready_anchor, "\tsweet_capture_prev_log();\n" + ready_anchor, 1)
+
+    # 4c. helpers before sweet_log_start
     anchor = """static void
 sweet_log_start(void)
 {
@@ -209,49 +225,35 @@ sweet_log_start(void)
     if s.count(anchor) != 1:
         print(f"0175: sweet_log_start anchor count={s.count(anchor)}")
         sys.exit(1)
-    helper = """/* 0175: print a byte slice of saved console text line by line. */
-static void
-sweet_log_emit(const char *p, uint32_t len)
-{
-	char line[256];
-	uint32_t n = 0;
+    helper = r"""/* 0175: snapshot of the previous boot's saved console log, taken before
+ * this boot's first flush (any sweet_trace after su.ready=1) overwrites the
+ * on-disk log block. Printed from memory later in sweet_log_start().
+ */
+#define SWEET_DUMP_MAX (16u * 1024)
+static char sweet_prev_log_buf[SWEET_DUMP_MAX];
+static uint32_t sweet_prev_log_len;
+static uint64_t sweet_prev_log_total;
+static uint32_t sweet_prev_log_seq;
+static bool sweet_prev_log_ok;
 
-	for (uint32_t i = 0; i < len; i++) {
-		char c = p[i];
-		if (c == '\\r') {
-			continue;
-		}
-		line[n++] = c;
-		if (c == '\\n' || n >= sizeof(line) - 1) {
-			line[n] = 0;
-			printf("%s", line);
-			n = 0;
-		}
-	}
-	if (n > 0) {
-		line[n] = 0;
-		printf("%s\\n", line);
-	}
-}
-
-/* 0175 sweet_log_dump_saved: print the tail of the PREVIOUS boot's persistent log. */
 static void
-sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
+sweet_capture_prev_log(void)
 {
+	uint32_t dumpkib = 0, offkib = 0;
 	struct sweet_log_header h;
 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
-	uint64_t total, from, slice, emitted = 0;
-	uint64_t want;
 	void *view = (void *)(su.dma + DMA_BOUNCE);
+	uint64_t total, from, slice, want, emitted = 0;
 	uint32_t skip, blk, nblk, done = 0;
 	int err;
 
-	if (kib == 0) {
-		kib = 8;
+	if (!PE_parse_boot_argn("sweetlogdump", &dumpkib, sizeof(dumpkib)) || dumpkib == 0) {
+		return;
 	}
-	want = (uint64_t)kib * 1024ULL;
-	if (want > SWEET_LOG_SIZE) {
-		want = SWEET_LOG_SIZE;
+	PE_parse_boot_argn("sweetlogoff", &offkib, sizeof(offkib));
+	want = (uint64_t)dumpkib * 1024ULL;
+	if (want > SWEET_DUMP_MAX) {
+		want = SWEET_DUMP_MAX;
 	}
 	lck_mtx_lock(&sweet_ufs_lock);
 	err = ufs_read_blocks(base, 1);
@@ -260,12 +262,10 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 	}
 	lck_mtx_unlock(&sweet_ufs_lock);
 	if (err) {
-		printf("SWEETLOGDUMP: header read err %d\\n", err);
 		return;
 	}
 	memcpy(&h, (void *)su.stage, sizeof(h));
 	if (memcmp(h.magic, "SWEETLOG", 8) != 0 || h.version != 1 || h.size != SWEET_LOG_SIZE) {
-		printf("SWEETLOGDUMP: no saved log (version %u size %u)\\n", h.version, h.size);
 		return;
 	}
 	total = h.total;
@@ -276,9 +276,6 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 		from = startpos;
 		slice = endpos - startpos;
 	}
-	printf("SWEETLOGDUMP: total=%llu seq=%u dump [%llu,%llu)\\n",
-	    (unsigned long long)total, (unsigned)h.seq,
-	    (unsigned long long)from, (unsigned long long)(from + slice));
 	if (slice == 0) {
 		return;
 	}
@@ -305,7 +302,6 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 		}
 		lck_mtx_unlock(&sweet_ufs_lock);
 		if (err) {
-			printf("SWEETLOGDUMP: read err %d at blk %u\\n", err, blk);
 			return;
 		}
 		p0 = done ? 0 : skip;
@@ -313,7 +309,13 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 		if (plen > slice - emitted) {
 			plen = (uint32_t)(slice - emitted);
 		}
-		sweet_log_emit((const char *)su.stage + p0, plen);
+		if (emitted + plen > SWEET_DUMP_MAX) {
+			plen = (uint32_t)(SWEET_DUMP_MAX - emitted);
+		}
+		if (plen == 0) {
+			break;
+		}
+		memcpy(sweet_prev_log_buf + emitted, (const char *)su.stage + p0, plen);
 		emitted += plen;
 		blk += n;
 		if (blk >= SWEET_LOG_SIZE / UFS_BLOCK) {
@@ -322,6 +324,50 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 		nblk -= n;
 		done = 1;
 	}
+	sweet_prev_log_total = total;
+	sweet_prev_log_seq = h.seq;
+	sweet_prev_log_len = (uint32_t)emitted;
+	sweet_prev_log_ok = true;
+}
+
+/* 0175: print a byte slice of saved console text line by line. */
+static void
+sweet_log_emit(const char *p, uint32_t len)
+{
+	char line[256];
+	uint32_t n = 0;
+
+	for (uint32_t i = 0; i < len; i++) {
+		char c = p[i];
+		if (c == '\r') {
+			continue;
+		}
+		line[n++] = c;
+		if (c == '\n' || n >= sizeof(line) - 1) {
+			line[n] = 0;
+			printf("%s", line);
+			n = 0;
+		}
+	}
+	if (n > 0) {
+		line[n] = 0;
+		printf("%s\n", line);
+	}
+}
+
+/* 0175 sweet_log_dump_saved: print the previous boot's saved log tail. */
+static void
+sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
+{
+	(void)kib;
+	(void)offkib;
+	if (!sweet_prev_log_ok) {
+		printf("SWEETLOGDUMP: no saved log captured\n");
+		return;
+	}
+	printf("SWEETLOGDUMP: total=%llu seq=%u len=%u\n",
+	    (unsigned long long)sweet_prev_log_total, sweet_prev_log_seq, sweet_prev_log_len);
+	sweet_log_emit(sweet_prev_log_buf, sweet_prev_log_len);
 }
 
 """
