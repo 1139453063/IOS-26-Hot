@@ -242,7 +242,7 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
 	uint64_t total, from, slice, emitted = 0;
 	uint64_t want;
-	void *view = (void *)(su.view + DMA_BOUNCE);
+	void *view = (void *)(su.dma + DMA_BOUNCE);
 	uint32_t skip, blk, nblk, done = 0;
 	int err;
 
