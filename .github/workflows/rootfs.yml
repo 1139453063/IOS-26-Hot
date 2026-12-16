@@ -56,8 +56,8 @@ jobs:
           df -h /mnt /
           cd /mnt/work
           curl -L --retry 5 --retry-delay 5 -o ipsw.zip \
-            "https://updates.cdn-apple.com/2026FallFCS/5a395bcb-525c-4bdd-8953-ff685b86c973/iPhone12,3,iPhone12,5_27.2.1_24B156_Restore.ipsw"
-          unzip -o -q ipsw.zip "BuildManifest.plist" "141-09290-223.dmg.aea" "141-10319-234.dmg.aea" "141-08824-252.dmg"
+            "https://updates.cdn-apple.com/2026FallFCS/c8706739-7c62-4ce1-82dd-5cae7bb63fbe/iPhone15,2_27.2.1_24B156_Restore.ipsw"
+          unzip -o -q ipsw.zip "BuildManifest.plist" "141-10354-223.dmg.aea" "141-09733-235.dmg.aea" "141-08824-252.dmg"
           rm -f ipsw.zip
           ls -l
           df -h /mnt
@@ -67,7 +67,7 @@ jobs:
           sudo chmod 666 /dev/fuse
           cd /mnt/work
           sudo bash "$GITHUB_WORKSPACE/tools/mkiosroot.sh" \
-            141-09290-223.dmg.aea 141-10319-234.dmg.aea 141-08824-252.dmg \
+            141-10354-223.dmg.aea 141-09733-235.dmg.aea 141-08824-252.dmg \
             /mnt/work/ios27-root.img 24G
           ls -l /mnt/work
           df -h /mnt
@@ -98,7 +98,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="rootfs-24B156-tweaked-${{ github.run_id }}"
+          TAG="rootfs-24B156-14pro-tweaked-${{ github.run_id }}"
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             -t "iOS 27.2.1 (24B156) HFSX rootfs for userdata" \
             -n "Case-sensitive HFSX root (OS + SystemOS + AppOS cryptexes, arm64e de-PACed). Split gzip parts of an Android sparse image."
