@@ -228,6 +228,9 @@ sweet_log_start(void)
     helper = r"""/* 0175: snapshot of the previous boot's saved console log, taken before
  * this boot's first flush (any sweet_trace after su.ready=1) overwrites the
  * on-disk log block. Printed from memory later in sweet_log_start().
+ * Also supports raw ring windows (sweetlograw=KiB) and a per-128KiB
+ * timestamp map of the raw ring (sweetlogmap=1) to recover a log whose
+ * header was already overwritten by an earlier boot.
  */
 #define SWEET_DUMP_MAX (16u * 1024)
 static char sweet_prev_log_buf[SWEET_DUMP_MAX];
@@ -236,45 +239,121 @@ static uint64_t sweet_prev_log_total;
 static uint32_t sweet_prev_log_seq;
 static bool sweet_prev_log_ok;
 
+#define SWEET_MAP_SEG_BYTES (128u * 1024u)
+#define SWEET_MAP_SEGS      (SWEET_LOG_SIZE / SWEET_MAP_SEG_BYTES)
+static uint32_t sweet_map_tmin[SWEET_MAP_SEGS], sweet_map_tmax[SWEET_MAP_SEGS], sweet_map_cnt[SWEET_MAP_SEGS];
+static uint32_t sweet_map_valid, sweet_map_err;
+
+static void
+sweet_log_map_scan(uint64_t base, void *view)
+{
+	uint32_t bps = SWEET_MAP_SEG_BYTES / UFS_BLOCK;
+	int err = 0;
+
+	for (uint32_t s = 0; s < SWEET_MAP_SEGS; s++) {
+		uint32_t n = bps, tmin = 0, tmax = 0, cnt = 0;
+		const char *b;
+		uint32_t len;
+		bool bol = true;
+
+		lck_mtx_lock(&sweet_ufs_lock);
+		err = ufs_read_blocks(base + 1 + (uint64_t)s * bps, n);
+		if (!err) {
+			dma_in((void *)su.stage, view, (size_t)n * UFS_BLOCK);
+		}
+		lck_mtx_unlock(&sweet_ufs_lock);
+		if (err) {
+			break;
+		}
+		b = (const char *)su.stage;
+		len = n * UFS_BLOCK;
+		for (uint32_t i = 0; i < len; i++) {
+			if (bol && b[i] == '[') {
+				uint32_t j = i + 1, v = 0, nd = 0;
+				while (j < len && b[j] >= '0' && b[j] <= '9' && nd < 7) {
+					v = v * 10 + (uint32_t)(b[j] - '0');
+					j++;
+					nd++;
+				}
+				if (nd > 0 && j < len && b[j] == '.') {
+					if (cnt == 0 || v < tmin) {
+						tmin = v;
+					}
+					if (cnt == 0 || v > tmax) {
+						tmax = v;
+					}
+					cnt++;
+				}
+			}
+			bol = (b[i] == '\n');
+		}
+		sweet_map_tmin[s] = tmin;
+		sweet_map_tmax[s] = tmax;
+		sweet_map_cnt[s] = cnt;
+	}
+	sweet_map_err = (uint32_t)err;
+	sweet_map_valid = 1;
+}
+
 static void
 sweet_capture_prev_log(void)
 {
-	uint32_t dumpkib = 0, offkib = 0;
+	uint32_t dumpkib = 0, offkib = 0, rawkib = 0, domap = 0;
 	struct sweet_log_header h;
 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
 	void *view = (void *)(su.dma + DMA_BOUNCE);
-	uint64_t total, from, slice, want, emitted = 0;
+	uint64_t total = 0, from = 0, slice = 0, want = 0, emitted = 0;
 	uint32_t skip, blk, nblk, done = 0;
 	int err;
 
-	if (!PE_parse_boot_argn("sweetlogdump", &dumpkib, sizeof(dumpkib)) || dumpkib == 0) {
+	PE_parse_boot_argn("sweetlogmap", &domap, sizeof(domap));
+	PE_parse_boot_argn("sweetlograw", &rawkib, sizeof(rawkib));
+	PE_parse_boot_argn("sweetlogdump", &dumpkib, sizeof(dumpkib));
+
+	if (domap) {
+		sweet_log_map_scan(base, view);
+	}
+	if (rawkib > 0) {
+		if (dumpkib == 0) {
+			dumpkib = 6;
+		}
+		want = (uint64_t)dumpkib * 1024ULL;
+		if (want > SWEET_DUMP_MAX) {
+			want = SWEET_DUMP_MAX;
+		}
+		from = (uint64_t)(rawkib % (SWEET_LOG_SIZE / 1024u)) * 1024ULL;
+		slice = want;
+		total = from;
+	} else if (dumpkib > 0) {
+		PE_parse_boot_argn("sweetlogoff", &offkib, sizeof(offkib));
+		want = (uint64_t)dumpkib * 1024ULL;
+		if (want > SWEET_DUMP_MAX) {
+			want = SWEET_DUMP_MAX;
+		}
+		lck_mtx_lock(&sweet_ufs_lock);
+		err = ufs_read_blocks(base, 1);
+		if (!err) {
+			dma_in((void *)su.stage, view, UFS_BLOCK);
+		}
+		lck_mtx_unlock(&sweet_ufs_lock);
+		if (err) {
+			return;
+		}
+		memcpy(&h, (void *)su.stage, sizeof(h));
+		if (memcmp(h.magic, "SWEETLOG", 8) != 0 || h.version != 1 || h.size != SWEET_LOG_SIZE) {
+			return;
+		}
+		total = h.total;
+		{
+			uint64_t off = (uint64_t)offkib * 1024ULL;
+			uint64_t endpos = total > off ? total - off : 0;
+			uint64_t startpos = endpos > want ? endpos - want : 0;
+			from = startpos;
+			slice = endpos - startpos;
+		}
+		sweet_prev_log_seq = h.seq;
+	} else {
 		return;
-	}
-	PE_parse_boot_argn("sweetlogoff", &offkib, sizeof(offkib));
-	want = (uint64_t)dumpkib * 1024ULL;
-	if (want > SWEET_DUMP_MAX) {
-		want = SWEET_DUMP_MAX;
-	}
-	lck_mtx_lock(&sweet_ufs_lock);
-	err = ufs_read_blocks(base, 1);
-	if (!err) {
-		dma_in((void *)su.stage, view, UFS_BLOCK);
-	}
-	lck_mtx_unlock(&sweet_ufs_lock);
-	if (err) {
-		return;
-	}
-	memcpy(&h, (void *)su.stage, sizeof(h));
-	if (memcmp(h.magic, "SWEETLOG", 8) != 0 || h.version != 1 || h.size != SWEET_LOG_SIZE) {
-		return;
-	}
-	total = h.total;
-	{
-		uint64_t off = (uint64_t)offkib * 1024ULL;
-		uint64_t endpos = total > off ? total - off : 0;
-		uint64_t startpos = endpos > want ? endpos - want : 0;
-		from = startpos;
-		slice = endpos - startpos;
 	}
 	if (slice == 0) {
 		return;
@@ -325,7 +404,6 @@ sweet_capture_prev_log(void)
 		done = 1;
 	}
 	sweet_prev_log_total = total;
-	sweet_prev_log_seq = h.seq;
 	sweet_prev_log_len = (uint32_t)emitted;
 	sweet_prev_log_ok = true;
 }
@@ -355,14 +433,25 @@ sweet_log_emit(const char *p, uint32_t len)
 	}
 }
 
-/* 0175 sweet_log_dump_saved: print the previous boot's saved log tail. */
+/* 0175 sweet_log_dump_saved: print map / previous boot's saved log tail. */
 static void
 sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
 {
 	(void)kib;
 	(void)offkib;
+	if (sweet_map_valid) {
+		printf("SWEETLOGMAP seg=%uKiB err=%u\n",
+		    (unsigned)(SWEET_MAP_SEG_BYTES / 1024), sweet_map_err);
+		for (uint32_t s = 0; s < SWEET_MAP_SEGS; s++) {
+			printf("SEG%02u blk%03u t=%u..%u n=%u\n", s,
+			    (unsigned)(s * (SWEET_MAP_SEG_BYTES / UFS_BLOCK)),
+			    sweet_map_tmin[s], sweet_map_tmax[s], sweet_map_cnt[s]);
+		}
+	}
 	if (!sweet_prev_log_ok) {
-		printf("SWEETLOGDUMP: no saved log captured\n");
+		if (!sweet_map_valid) {
+			printf("SWEETLOGDUMP: no saved log captured\n");
+		}
 		return;
 	}
 	printf("SWEETLOGDUMP: total=%llu seq=%u len=%u\n",
@@ -379,10 +468,13 @@ sweet_log_dump_saved(uint32_t kib, uint32_t offkib)
         sys.exit(1)
     call_blk = """	/* 0175: dump a window of the previous boot's saved console log, then freeze it. */
 	{
-		uint32_t dumpkib = 0;
-		if (PE_parse_boot_argn("sweetlogdump", &dumpkib, sizeof(dumpkib)) && dumpkib > 0) {
+		uint32_t dumpkib = 0, rawkib = 0, domap = 0;
+		extern int sweet_console_muted;
+		PE_parse_boot_argn("sweetlogmap", &domap, sizeof(domap));
+		PE_parse_boot_argn("sweetlograw", &rawkib, sizeof(rawkib));
+		PE_parse_boot_argn("sweetlogdump", &dumpkib, sizeof(dumpkib));
+		if (domap || rawkib > 0 || dumpkib > 0) {
 			uint32_t offkib = 0;
-			extern int sweet_console_muted;
 			PE_parse_boot_argn("sweetlogoff", &offkib, sizeof(offkib));
 			sweet_log_dump_saved(dumpkib, offkib);
 			sweet_console_muted = 1;
