@@ -72,6 +72,16 @@ jobs:
           ls -l /mnt/work
           df -h /mnt
 
+      - name: Apply sweet-root-tweaks (Setup/migration preseed, launchd cleanup, activation ark)
+        run: |
+          cd /mnt/work
+          sudo mkdir -p /mnt/root
+          sudo fsck.hfsplus -fy ios27-root.img || true
+          sudo mount -t hfsplus -o loop,force ios27-root.img /mnt/root
+          sudo python3 "$GITHUB_WORKSPACE/tools/sweet-root-tweaks.py" /mnt/root
+          sudo umount /mnt/root
+          ls -l ios27-root.img
+
       - name: Sparse, compress, split
         run: |
           cd /mnt/work
@@ -88,7 +98,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="rootfs-24B156-${{ github.run_id }}"
+          TAG="rootfs-24B156-tweaked-${{ github.run_id }}"
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             -t "iOS 27.2.1 (24B156) HFSX rootfs for userdata" \
             -n "Case-sensitive HFSX root (OS + SystemOS + AppOS cryptexes, arm64e de-PACed). Split gzip parts of an Android sparse image."
