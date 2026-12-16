@@ -28,6 +28,13 @@ if "SWEET AMFI: sig %s" in s:
     print("0173: already applied")
     sys.exit(0)
 
+inc = "#include <sys/vnode.h>\n"
+if "#include <sys/vnode_internal.h>" not in s:
+    if s.count(inc) != 1:
+        print(f"0173: include anchor count={s.count(inc)}")
+        sys.exit(1)
+    s = s.replace(inc, inc + "#include <sys/vnode_internal.h>\n")
+
 anchor = """	mount_t mp = vnode_mount(vp);
 	*cs_flags |= CS_SIGNED;
 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
