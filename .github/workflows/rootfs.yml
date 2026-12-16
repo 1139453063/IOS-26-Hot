@@ -56,8 +56,8 @@ jobs:
           df -h /mnt /
           cd /mnt/work
           curl -L --retry 5 --retry-delay 5 -o ipsw.zip \
-            "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/140-25381/6ABE5EEB-511D-4DF4-AB43-FE86D0A7718A/iPhone12,3,iPhone12,5_26.5.2_23F84_Restore.ipsw"
-          unzip -o -q ipsw.zip "BuildManifest.plist" "*.dmg" "*.dmg.aea"
+            "https://updates.cdn-apple.com/2026FallFCS/5a395bcb-525c-4bdd-8953-ff685b86c973/iPhone12,3,iPhone12,5_27.2.1_24B156_Restore.ipsw"
+          unzip -o -q ipsw.zip "BuildManifest.plist" "141-09290-223.dmg.aea" "141-10319-234.dmg.aea" "141-08824-252.dmg"
           rm -f ipsw.zip
           ls -l
           df -h /mnt
@@ -67,8 +67,8 @@ jobs:
           sudo chmod 666 /dev/fuse
           cd /mnt/work
           sudo bash "$GITHUB_WORKSPACE/tools/mkiosroot.sh" \
-            094-55352-108.dmg.aea 094-55541-109.dmg.aea 094-54871-112.dmg \
-            /mnt/work/ios26-root.img 24G
+            141-09290-223.dmg.aea 141-10319-234.dmg.aea 141-08824-252.dmg \
+            /mnt/work/ios27-root.img 24G
           ls -l /mnt/work
           df -h /mnt
 
@@ -76,22 +76,22 @@ jobs:
         run: |
           cd /mnt/work
           rm -f *.dmg *.dmg.aea BuildManifest.plist
-          img2simg ios26-root.img ios26-root.simg
-          rm -f ios26-root.img
-          pigz -1 -p "$(nproc)" ios26-root.simg
-          split -b 1900M ios26-root.simg.gz ios26-root.simg.gz.part-
+          img2simg ios27-root.img ios27-root.simg
+          rm -f ios27-root.img
+          pigz -1 -p "$(nproc)" ios27-root.simg
+          split -b 1900M ios27-root.simg.gz ios27-root.simg.gz.part-
           ls -l
-          sha256sum ios26-root.simg.gz.part-* > SHA256SUMS.txt
+          sha256sum ios27-root.simg.gz.part-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="rootfs-23F84-${{ github.run_id }}"
+          TAG="rootfs-24B156-${{ github.run_id }}"
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
-            -t "iOS 26.5.2 (23F84) HFSX rootfs for userdata" \
+            -t "iOS 27.2.1 (24B156) HFSX rootfs for userdata" \
             -n "Case-sensitive HFSX root (OS + SystemOS + AppOS cryptexes, arm64e de-PACed). Split gzip parts of an Android sparse image."
-          gh release upload "$TAG" /mnt/work/ios26-root.simg.gz.part-* /mnt/work/SHA256SUMS.txt -R "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" /mnt/work/ios27-root.simg.gz.part-* /mnt/work/SHA256SUMS.txt -R "$GITHUB_REPOSITORY"
           echo "### rootfs release: $TAG" >> "$GITHUB_STEP_SUMMARY"
           du -sh /mnt/work/* | tail -5 >> "$GITHUB_STEP_SUMMARY"
