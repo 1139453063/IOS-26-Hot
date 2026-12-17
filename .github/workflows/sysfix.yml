@@ -2,6 +2,11 @@ name: sysfix
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ios27-sysfix]
+    paths:
+      - "phone/media/inject_sysfix.c"
+      - ".github/workflows/sysfix.yml"
 
 permissions:
   contents: read
