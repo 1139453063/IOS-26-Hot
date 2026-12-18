@@ -110,11 +110,12 @@ sub("iokit/Kernel/arm/hid/SweetHID.cpp",
     "#define SWEET_PANEL_W 1080\n"
     "#define SWEET_PANEL_H 2400\n",
     "/* Touch reports panel pixels; NEX3 PD1923's panel is 1080x2256 (SOFEG04). The boot\n"
-    " * framebuffer / logical canvas stays 1080x2340: keep both for the crop mapping. */\n"
+    " * framebuffer / logical canvas is the panel itself (1080x2256): the ABL fb is\n"
+    " * 1080x2340, so a 2340-tall logical canvas loses the bottom 84 rows on the panel. */\n"
     "#define SWEET_PANEL_W 1080\n"
     "#define SWEET_PANEL_H 2256\n"
     "#define SWEET_FB_W    1080\n"
-    "#define SWEET_FB_H    2340\n")
+    "#define SWEET_FB_H    2256\n")
 
 sub("iokit/Kernel/arm/hid/SweetHID.cpp",
     "\tfLogicalW = native ? 1080 : 1125;\n"
