@@ -1,0 +1,39 @@
+name: sysfix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios27-sysfix]
+    paths:
+      - "phone/media/inject_sysfix.c"
+      - ".github/workflows/sysfix.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build libhot_sysfix.dylib for iOS arm64
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+            -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib \
+            -install_name /usr/local/lib/libhot_sysfix.dylib \
+            -framework CoreFoundation -framework Foundation -lobjc \
+            -Wl,-dead_strip -o phone/media/libhot_sysfix.dylib phone/media/inject_sysfix.c
+          xcrun strip -x phone/media/libhot_sysfix.dylib || true
+          codesign -f -s - phone/media/libhot_sysfix.dylib || true
+          ls -l phone/media/libhot_sysfix.dylib
+          file phone/media/libhot_sysfix.dylib
+          shasum -a 256 phone/media/libhot_sysfix.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libhot_sysfix
+          path: phone/media/libhot_sysfix.dylib
+          if-no-files-found: error
