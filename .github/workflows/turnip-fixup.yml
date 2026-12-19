@@ -1,0 +1,68 @@
+name: turnip-fixup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/turnip-fixup]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode and Homebrew tools
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install bison flex ninja pkg-config glslang spirv-tools
+          chmod +x work/userland/bin/ios-cc tools/*.sh phone/*/*.sh
+
+      - name: Build Turnip with chained fixups
+        run: |
+          git clone --depth 1 https://github.com/UniXNU/UniXNU.git reference-repos/UniXNU
+          mkdir -p work/turnip
+          git init -q work/turnip/mesa
+          git -C work/turnip/mesa fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || \
+            git -C work/turnip/mesa fetch --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git -C work/turnip/mesa checkout -q FETCH_HEAD
+          python3 - <<'PY'
+          import json, os, subprocess
+          cfg = json.load(open("reference-repos/UniXNU/scripts/data/adreno-compiler-inputs.json"))
+          for rel in cfg["patches"]:
+              p = os.path.abspath("reference-repos/UniXNU/" + rel)
+              r = subprocess.run(["git", "-C", "work/turnip/mesa", "apply", "--check", p], capture_output=True, text=True)
+              if r.returncode == 0:
+                  subprocess.run(["git", "-C", "work/turnip/mesa", "apply", p], check=True)
+                  print("Applied:", rel)
+              else:
+                  print("Skipped (not needed for runtime dylib):", rel, r.stderr.strip())
+          assert os.path.exists("work/turnip/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"), "tu_knl_darwin.cc missing!"
+          PY
+          for p in phone/turnip/patches/*.patch; do
+            git -C work/turnip/mesa apply "$PWD/$p"
+          done
+          python3 -m venv work/turnip/venv
+          work/turnip/venv/bin/pip install -q meson mako pyyaml packaging
+          sh tools/build-turnip-ios.sh ios
+          lib=work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+          strip -x "$lib"
+          codesign -f -s - "$lib"
+          ls -la "$lib"
+          file "$lib"
+          otool -l "$lib" | grep -E 'LC_DYLD_(CHAINED_FIXUPS|INFO_ONLY|EXPORTS)' -A3 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libvulkan-fixup
+          path: work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+          if-no-files-found: error
