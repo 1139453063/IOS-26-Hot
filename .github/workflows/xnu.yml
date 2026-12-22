@@ -103,9 +103,15 @@ jobs:
 
       - name: Deps
         run: |
-          for pkg in jq gum bash cmake ninja; do
+          for pkg in jq bash cmake ninja; do
             command -v "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
+          # gum is only used by build.sh's interactive menu. Homebrew no longer
+          # ships Intel bottles (Sept 2026), so stub it when missing, like xcodes.
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
           # build.sh checks command -v xcodes; only install stub if xcodes is not already preinstalled
           if ! command -v xcodes >/dev/null 2>&1; then
             printf '#!/bin/sh\nexit 0\n' | sudo tee "$(brew --prefix)/bin/xcodes" >/dev/null
