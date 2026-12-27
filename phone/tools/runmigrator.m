@@ -17,6 +17,8 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/types.h>
 
 @interface DataClassMigrator : NSObject
 + (id)dataClassMigratorForBundleAtPath:(NSString *)path;
@@ -28,27 +30,25 @@
 
 static int kill_by_comm(const char *want)
 {
+	int mib[4] = { CTL_KERN, KERN_PROC_ALL, 0, 0 };
+	size_t sz = 0;
+	if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0) return -2;
+	struct kinfo_proc *kp = malloc(sz);
+	if (!kp) return -3;
+	if (sysctl(mib, 3, kp, &sz, NULL, 0) != 0) { free(kp); return -4; }
+	int n = (int)(sz / sizeof(struct kinfo_proc));
 	int killed = 0;
-	size_t wl = strlen(want);
-	for (int pid = 1; pid < 3000; pid++) {
-		if (pid == getpid()) continue;
-		int mib[4] = { CTL_KERN, KERN_PROCARGS2, pid, 0 };
-		char buf[2048];
-		size_t sz = sizeof(buf);
-		if (sysctl(mib, 3, buf, &sz, NULL, 0) != 0 || sz < 4) continue;
-		int found = 0;
-		/* argv[0] is the basename or full path; scan NUL-separated tokens */
-		size_t pos = sizeof(int);
-		while (pos < sz) {
-			const char *tok = buf + pos;
-			size_t tl = strnlen(tok, sz - pos);
-			if (tl == wl && memcmp(tok, want, wl) == 0) { found = 1; break; }
-			const char *slash = strrchr(tok, '/');
-			if (slash && strcmp(slash + 1, want) == 0) { found = 1; break; }
-			pos += tl + 1;
-		}
-		if (found && kill(pid, SIGKILL) == 0) killed++;
+	for (int i = 0; i < n; i++) {
+		pid_t pid = kp[i].kp_proc.p_pid;
+		char name[17];
+		memcpy(name, kp[i].kp_proc.p_comm, 16);
+		name[16] = 0;
+		if (strcmp(name, want) != 0 || pid == getpid()) continue;
+		fprintf(stderr, "runmigrator: killing %s pid=%d\n", name, pid);
+		fflush(stderr);
+		if (kill(pid, SIGKILL) == 0) killed++;
 	}
+	free(kp);
 	return killed;
 }
 
@@ -74,22 +74,36 @@ static void rm_rf(const char *path)
 	}
 }
 
-static int purge_ls_db(void)
+static int purge_dir_ls(const char *dir, int do_delete)
 {
-	const char *dir = "/private/var/mobile/Library/Caches";
 	DIR *d = opendir(dir);
 	if (!d) return -1;
 	int n = 0;
 	struct dirent *de;
 	while ((de = readdir(d))) {
-		if (strncmp(de->d_name, "com.apple.LaunchServices-", 25) != 0) continue;
-		char p[1024];
-		snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
-		rm_rf(p);
+		if (!strstr(de->d_name, "LaunchServices")) continue;
+		fprintf(stderr, "runmigrator: lsfile %s/%s%s\n", dir, de->d_name,
+		        do_delete ? " (delete)" : " (probe)");
+		fflush(stderr);
+		if (do_delete) {
+			char p[1024];
+			snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+			rm_rf(p);
+		}
 		n++;
 	}
 	closedir(d);
 	return n;
+}
+
+static int purge_ls_db(void)
+{
+	int total = 0;
+	total += purge_dir_ls("/private/var/mobile/Library/Caches", 1);
+	total += purge_dir_ls("/private/var/mobile/Library/Preferences", 1);
+	total += purge_dir_ls("/private/var/mobile/Library", 1);
+	total += purge_dir_ls("/private/var/root/Library/Caches", 1);
+	return total < 0 ? 0 : total;
 }
 
 static void stage(int n, const char *s)
@@ -188,7 +202,12 @@ static int run_with_timeout(const char *name, int (*fn)(void), int timeout_sec)
 		usleep(100000);
 	}
 	kill(p, SIGKILL);
-	waitpid(p, &status, 0);
+	/* Do NOT block in waitpid here: a child stuck in an uninterruptible
+	 * LaunchServices wait may not reap promptly; move on to the other path. */
+	for (int j = 0; j < 10; j++) {
+		if (waitpid(p, &status, WNOHANG) == p) break;
+		usleep(20000);
+	}
 	char msg[96];
 	snprintf(msg, sizeof(msg), "%s TIMEOUT after %ds", name, timeout_sec);
 	stage(32, msg);
