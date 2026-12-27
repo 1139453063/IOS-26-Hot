@@ -8,6 +8,8 @@
  */
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 @interface DataClassMigrator : NSObject
 + (id)dataClassMigratorForBundleAtPath:(NSString *)path;
@@ -20,16 +22,19 @@
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
-		if (argc < 2) {
-			fprintf(stderr, "usage: runmigrator BUNDLE [disposition] [didUpgrade]\n");
-			return 2;
+		const char *bundle = argc > 1 ? argv[1] :
+			"/System/Library/DataClassMigrators/00LaunchServicesMigrator.migrator";
+		const char *marker = "/private/var/local/runmigrator.done";
+		if (access(marker, F_OK) == 0) {
+			return 0;
 		}
+		fprintf(stderr, "runmigrator: bundle=%s\n", bundle);
 		if (!dlopen("/System/Library/PrivateFrameworks/DataMigration.framework/DataMigration", RTLD_NOW)) {
 			fprintf(stderr, "dlopen DataMigration: %s\n", dlerror());
 			return 1;
 		}
 		Class dcm = NSClassFromString(@"DataClassMigrator");
-		id m = [dcm dataClassMigratorForBundleAtPath:[NSString stringWithUTF8String:argv[1]]];
+		id m = [dcm dataClassMigratorForBundleAtPath:[NSString stringWithUTF8String:bundle]];
 		if (!m) {
 			fprintf(stderr, "no migrator from %s\n", argv[1]);
 			return 1;
@@ -39,6 +44,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "running %s\n", [[m description] UTF8String]);
 		BOOL ok = [m performMigration];
 		fprintf(stderr, "performMigration -> %d\n", ok);
+		if (ok) {
+			int fd = open(marker, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+			if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
+		}
 		return ok ? 0 : 1;
 	}
 }
