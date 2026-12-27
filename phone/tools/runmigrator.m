@@ -105,22 +105,112 @@ static void stage(int n, const char *s)
 	fflush(stderr);
 }
 
+#include <sys/wait.h>
+
+@interface LSApplicationWorkspace : NSObject
++ (instancetype)defaultWorkspace;
+- (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)s internal:(BOOL)i user:(BOOL)u;
+- (void)_LSPrivateNoteMigratorRunning;
+@end
+
+static const char *g_bundle;
+static unsigned g_disp;
+static BOOL g_upgrade;
+
+static int attempt_datamigration(void)
+{
+	stage(40, "dm: dlopen DataMigration");
+	void *dm = dlopen("/System/Library/PrivateFrameworks/DataMigration.framework/DataMigration", RTLD_NOW);
+	if (!dm) {
+		stage(41, dlerror());
+		return 0;
+	}
+	stage(42, "dm: DataMigration loaded");
+	Class dcm = NSClassFromString(@"DataClassMigrator");
+	if (!dcm) {
+		stage(43, "dm: DataClassMigrator missing");
+		return 0;
+	}
+	stage(44, "dm: calling dataClassMigratorForBundleAtPath");
+	id m = [dcm dataClassMigratorForBundleAtPath:[NSString stringWithUTF8String:g_bundle]];
+	stage(45, m ? "dm: migrator created" : "dm: migrator nil");
+	if (!m) return 0;
+	[m setUserDataDisposition:g_disp];
+	[m setDidUpgrade:g_upgrade];
+	stage(46, "dm: calling performMigration");
+	BOOL ok = [m performMigration];
+	stage(47, ok ? "dm: performMigration OK" : "dm: performMigration NO");
+	return ok ? 1 : 0;
+}
+
+static int attempt_direct_rebuild(void)
+{
+	stage(50, "direct: getting LSApplicationWorkspace");
+	Class wscls = NSClassFromString(@"LSApplicationWorkspace");
+	if (!wscls) {
+		stage(51, "direct: no LSApplicationWorkspace class");
+		return 0;
+	}
+	LSApplicationWorkspace *ws = [wscls defaultWorkspace];
+	stage(52, ws ? "direct: workspace ready" : "direct: defaultWorkspace nil");
+	if (!ws) return 0;
+	stage(53, "direct: _LSPrivateNoteMigratorRunning");
+	[ws _LSPrivateNoteMigratorRunning];
+	stage(54, "direct: calling rebuild system/internal/user");
+	BOOL ok = [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:YES];
+	stage(55, ok ? "direct: rebuild OK" : "direct: rebuild NO");
+	return ok ? 1 : 0;
+}
+
+static int run_with_timeout(const char *name, int (*fn)(void), int timeout_sec)
+{
+	pid_t p = fork();
+	if (p == 0) {
+		int rc = fn();
+		_exit(rc ? 0 : 1);
+	}
+	if (p < 0) {
+		char msg[64];
+		snprintf(msg, sizeof(msg), "fork failed errno=%d", errno);
+		stage(30, msg);
+		return 0;
+	}
+	int status = 0;
+	for (int i = 0; i < timeout_sec * 10; i++) {
+		pid_t w = waitpid(p, &status, WNOHANG);
+		if (w == p) {
+			int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+			char msg[96];
+			snprintf(msg, sizeof(msg), "%s child done ok=%d status=0x%x", name, ok, status);
+			stage(31, msg);
+			return ok;
+		}
+		usleep(100000);
+	}
+	kill(p, SIGKILL);
+	waitpid(p, &status, 0);
+	char msg[96];
+	snprintf(msg, sizeof(msg), "%s TIMEOUT after %ds", name, timeout_sec);
+	stage(32, msg);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
 		setvbuf(stderr, NULL, _IONBF, 0);
 		stage(0, "start");
-		const char *bundle = argc > 1 ? argv[1] :
+		g_bundle = argc > 1 ? argv[1] :
 			"/System/Library/DataClassMigrators/00LaunchServicesMigrator.migrator";
+		g_disp = argc > 2 ? (unsigned)atoi(argv[2]) : 0;
+		g_upgrade = argc > 3 ? atoi(argv[3]) != 0 : NO;
 		const char *marker = "/private/var/mobile/Library/Caches/runmigrator.done";
 		if (access(marker, F_OK) == 0) {
+			stage(0, "marker exists");
 			return 0;
 		}
-		fprintf(stderr, "runmigrator: bundle=%s\n", bundle);
+		fprintf(stderr, "runmigrator: bundle=%s\n", g_bundle);
 		fflush(stderr);
-		/* Reset LaunchServices state: drop the on-disk DB the deadlocked lsd
-		 * is sitting on, then kill lsd so launchd respawns it in the clean
-		 * "waiting for seeding" state that the migrator can drive. */
 		int purged = purge_ls_db();
 		char msg[128];
 		snprintf(msg, sizeof(msg), "purged ls db entries=%d errno=%d", purged, errno);
@@ -130,42 +220,22 @@ int main(int argc, char **argv)
 		stage(2, msg);
 		usleep(2000000);
 		stage(3, "after lsd respawn");
-		stage(4, "dlopen DataMigration");
-		void *dm = dlopen("/System/Library/PrivateFrameworks/DataMigration.framework/DataMigration", RTLD_NOW);
-		if (!dm) {
-			fprintf(stderr, "dlopen DataMigration: %s\n", dlerror());
-			fflush(stderr);
-			stage(4, dlerror());
-			return 1;
+
+		int ok = run_with_timeout("datamigration", attempt_datamigration, 20);
+		if (!ok) {
+			stage(35, "datamigration failed or hung; trying direct LS rebuild");
+			ok = run_with_timeout("direct", attempt_direct_rebuild, 20);
 		}
-		stage(5, "DataMigration loaded");
-		Class dcm = NSClassFromString(@"DataClassMigrator");
-		stage(6, "DataClassMigrator looked up");
-		if (!dcm) {
-			stage(6, "DataClassMigrator missing");
-			return 1;
-		}
-		id m = [dcm dataClassMigratorForBundleAtPath:[NSString stringWithUTF8String:bundle]];
-		stage(7, m ? "migrator created" : "migrator nil");
-		if (!m) {
-			fprintf(stderr, "no migrator from %s\n", bundle);
-			fflush(stderr);
-			return 1;
-		}
-		[m setUserDataDisposition:argc > 2 ? (unsigned)atoi(argv[2]) : 0];
-		[m setDidUpgrade:argc > 3 ? atoi(argv[3]) != 0 : NO];
-		stage(8, "calling performMigration");
-		BOOL ok = [m performMigration];
-		stage(9, ok ? "performMigration OK" : "performMigration NO");
-		fprintf(stderr, "performMigration -> %d\n", ok);
-		fflush(stderr);
 		if (ok) {
+			stage(60, "MIGRATION SUCCESS");
 			int fd = open(marker, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 			if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 			int ks = kill_by_comm("SpringBoard");
 			snprintf(msg, sizeof(msg), "killed SpringBoard=%d", ks);
-			stage(10, msg);
+			stage(61, msg);
+			return 0;
 		}
-		return ok ? 0 : 1;
+		stage(62, "MIGRATION FAILED");
+		return 1;
 	}
 }
