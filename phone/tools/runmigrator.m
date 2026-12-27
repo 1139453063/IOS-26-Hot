@@ -407,8 +407,8 @@ int main(int argc, char **argv)
 			if (strcmp(argv[2], "dm") == 0) return attempt_datamigration() ? 0 : 1;
 			return attempt_direct_rebuild() ? 0 : 1;
 		}
-		stage(0, "start");
-		if (argc == 1) return run_prepfix();
+		/* launchd invokes us with the migrator bundle argument, so do not test argc==1 */
+		return run_prepfix();
 		g_bundle = argc > 1 ? argv[1] :
 			"/System/Library/DataClassMigrators/00LaunchServicesMigrator.migrator";
 		g_disp = argc > 2 ? (unsigned)atoi(argv[2]) : 0;
