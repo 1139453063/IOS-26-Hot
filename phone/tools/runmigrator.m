@@ -28,40 +28,46 @@
 - (void)setContext:(NSDictionary *)c;
 @end
 
+static void *g_proc_h;
+static int (*g_listpids)(void *, int);
+static int (*g_pname)(int, char *, int);
+
+static void init_libproc(void)
+{
+	if (g_proc_h) return;
+	g_proc_h = dlopen("/usr/lib/libproc.dylib", RTLD_NOW | RTLD_GLOBAL);
+	if (!g_proc_h) return;
+	g_listpids = (int (*)(void *, int))dlsym(g_proc_h, "proc_listallpids");
+	g_pname = (int (*)(int, char *, int))dlsym(g_proc_h, "proc_name");
+}
+
 static int proc_action(const char *want, int do_kill)
 {
 	int found = 0;
-	/* Prefer libproc: sysctl KERN_PROC_ALL is denied on recent iOS. */
-	void *h = dlopen("/usr/lib/libproc.dylib", RTLD_NOW);
-	if (h) {
-		int (*listpids)(void *, int) = (int (*)(void *, int))dlsym(h, "proc_listallpids");
-		int (*pname)(int, char *, int) = (int (*)(int, char *, int))dlsym(h, "proc_name");
-		if (listpids && pname) {
-			int cnt = listpids(NULL, 0);
-			if (cnt > 0) {
-				int cap = cnt + 64;
-				pid_t *pids = malloc(sizeof(pid_t) * cap);
-				int n = listpids(pids, sizeof(pid_t) * cap);
-				for (int i = 0; i < n; i++) {
-					pid_t pid = pids[i];
-					if (pid <= 0 || pid == getpid()) continue;
-					char name[64] = {0};
-					int r = pname(pid, name, sizeof(name) - 1);
-					if (r <= 0) continue;
-					if (strcmp(name, want) != 0) continue;
-					found++;
-					if (do_kill) {
-						fprintf(stderr, "runmigrator: libproc killing %s pid=%d\n", name, pid);
-						fflush(stderr);
-						kill(pid, SIGKILL);
-					}
+	init_libproc();
+	if (g_listpids && g_pname) {
+		int cnt = g_listpids(NULL, 0);
+		if (cnt > 0) {
+			int cap = cnt + 64;
+			pid_t *pids = malloc(sizeof(pid_t) * cap);
+			int n = g_listpids(pids, sizeof(pid_t) * cap);
+			for (int i = 0; i < n; i++) {
+				pid_t pid = pids[i];
+				if (pid <= 0 || pid == getpid()) continue;
+				char name[64] = {0};
+				int r = g_pname(pid, name, sizeof(name) - 1);
+				if (r <= 0) continue;
+				if (strcmp(name, want) != 0) continue;
+				found++;
+				if (do_kill) {
+					fprintf(stderr, "runmigrator: libproc killing %s pid=%d\n", name, pid);
+					fflush(stderr);
+					kill(pid, SIGKILL);
 				}
-				free(pids);
-				dlclose(h);
-				return found;
 			}
+			free(pids);
+			return found;
 		}
-		dlclose(h);
 	}
 	int mib[4] = { CTL_KERN, KERN_PROC_ALL, 0, 0 };
 	size_t sz = 0;
@@ -299,15 +305,8 @@ int main(int argc, char **argv)
 		int kl = kill_by_comm("lsd");
 		snprintf(msg, sizeof(msg), "killed lsd=%d", kl);
 		stage(2, msg);
-		int lsd_back = 0;
-		for (int w = 0; w < 60; w++) {
-			usleep(100000);
-			lsd_back = proc_action("lsd", 0);
-			if (lsd_back > 0) break;
-		}
-		snprintf(msg, sizeof(msg), "lsd respawn observed=%d", lsd_back);
-		stage(3, msg);
-		usleep(500000);
+		stage(3, "lsd killed; proceeding without proc re-scan");
+		sleep(1);
 
 		int ok = run_with_timeout("datamigration", attempt_datamigration, 20);
 		if (!ok) {
