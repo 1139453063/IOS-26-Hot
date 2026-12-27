@@ -108,6 +108,68 @@ static int kill_by_comm(const char *want)
 	return n < 0 ? n : n;
 }
 
+struct pid_entry {
+	pid_t pid;
+	char name[64];
+};
+
+/* Collect target pids in one enumeration pass. Never call proc_name on a
+ * process that we just SIGKILLed: a dying lsd can block proc_name in kernel. */
+static int collect_pids(const char *const *wants, int nw, struct pid_entry *out, int max)
+{
+	int nout = 0;
+	init_libproc();
+	if (g_listpids && g_pname) {
+		int cnt = g_listpids(NULL, 0);
+		if (cnt > 0) {
+			int cap = cnt + 64;
+			pid_t *pids = malloc(sizeof(pid_t) * cap);
+			if (!pids) return 0;
+			int n = g_listpids(pids, sizeof(pid_t) * cap);
+			for (int i = 0; i < n && nout < max; i++) {
+				pid_t pid = pids[i];
+				if (pid <= 0 || pid == getpid()) continue;
+				char name[64] = {0};
+				if (g_pname(pid, name, sizeof(name) - 1) <= 0) continue;
+				for (int j = 0; j < nw; j++) {
+					if (strcmp(name, wants[j]) == 0) {
+						out[nout].pid = pid;
+						strlcpy(out[nout].name, name, sizeof(out[nout].name));
+						nout++;
+						break;
+					}
+				}
+			}
+			free(pids);
+			return nout;
+		}
+	}
+	int mib[4] = { CTL_KERN, KERN_PROC_ALL, 0, 0 };
+	size_t sz = 0;
+	if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0) return 0;
+	struct kinfo_proc *kp = malloc(sz);
+	if (!kp) return 0;
+	if (sysctl(mib, 3, kp, &sz, NULL, 0) != 0) { free(kp); return 0; }
+	int n = (int)(sz / sizeof(struct kinfo_proc));
+	for (int i = 0; i < n && nout < max; i++) {
+		pid_t pid = kp[i].kp_proc.p_pid;
+		if (pid <= 0 || pid == getpid()) continue;
+		char name[17];
+		memcpy(name, kp[i].kp_proc.p_comm, 16);
+		name[16] = 0;
+		for (int j = 0; j < nw; j++) {
+			if (strcmp(name, wants[j]) == 0) {
+				out[nout].pid = pid;
+				strlcpy(out[nout].name, name, sizeof(out[nout].name));
+				nout++;
+				break;
+			}
+		}
+	}
+	free(kp);
+	return nout;
+}
+
 static void rm_rf(const char *path)
 {
 	struct stat st;
@@ -585,14 +647,98 @@ static void stage_system_apps(void)
 	fflush(stderr);
 }
 
-static int run_prepfix(void)
+/* /System/var-skel ships staged_system_apps as a symlink to /Applications on
+ * the read-only APFS System volume. On this layout apps are already installed
+ * in /Applications, so staged_system_apps must be an empty writable dir in the
+ * /private/var ramfs; otherwise lsd thinks 223 apps are waiting to be staged.
+ * Idempotent and runs before the marker check every boot. */
+static int ensure_staged_dir_real(void)
 {
-	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix2.done";
-	if (access(done, F_OK) == 0) {
-		stage(0, "prepfix2 already done");
+	const char *p = "/private/var/staged_system_apps";
+	struct stat st;
+	int changed = 0;
+	if (lstat(p, &st) == 0) {
+		if (S_ISLNK(st.st_mode)) {
+			char buf[512] = {0};
+			ssize_t n = readlink(p, buf, sizeof(buf) - 1);
+			fprintf(stderr, "prepfix: staged_system_apps is symlink -> %s; replacing with empty dir\n",
+				n > 0 ? buf : "?");
+			fflush(stderr);
+			if (unlink(p) != 0) {
+				fprintf(stderr, "prepfix: unlink staged_system_apps failed errno=%d\n", errno);
+				fflush(stderr);
+				return -1;
+			}
+			changed = 1;
+		} else if (!S_ISDIR(st.st_mode)) {
+			unlink(p);
+			changed = 1;
+		}
+	}
+	mkdir_p(p, 0755);
+	if (changed) {
+		fprintf(stderr, "prepfix: staged_system_apps now empty writable directory\n");
+		fflush(stderr);
+	}
+	return changed;
+}
+
+/* stage486 left 220 metadata-only UUID containers after rename() failed with
+ * EXDEV (staged_system_apps symlink -> read-only /Applications). Remove only
+ * containers that have no real .app directory; keep any genuine bundle. */
+static int cleanup_empty_bundle_containers(void)
+{
+	const char *base = "/private/var/containers/Bundle/Application";
+	DIR *d = opendir(base);
+	if (!d) {
+		fprintf(stderr, "prepfix: opendir %s failed errno=%d\n", base, errno);
+		fflush(stderr);
 		return 0;
 	}
-	stage(100, "prepfix2 start (iDroid full data volume prep + stageSystemApps)");
+	int removed = 0, kept = 0;
+	struct dirent *de;
+	while ((de = readdir(d))) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+		char cdir[1024];
+		snprintf(cdir, sizeof(cdir), "%s/%s", base, de->d_name);
+		struct stat st;
+		if (lstat(cdir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+		int has_app = 0;
+		DIR *cd = opendir(cdir);
+		if (cd) {
+			struct dirent *ce;
+			while ((ce = readdir(cd))) {
+				size_t l = strlen(ce->d_name);
+				if (l <= 4 || strcmp(ce->d_name + l - 4, ".app") != 0) continue;
+				char app[1600];
+				snprintf(app, sizeof(app), "%s/%s", cdir, ce->d_name);
+				struct stat ast;
+				if (lstat(app, &ast) == 0 && S_ISDIR(ast.st_mode)) { has_app = 1; break; }
+			}
+			closedir(cd);
+		}
+		if (has_app) {
+			kept++;
+		} else {
+			rm_rf(cdir);
+			removed++;
+		}
+	}
+	closedir(d);
+	fprintf(stderr, "prepfix: bundle containers kept=%d removed_empty=%d\n", kept, removed);
+	fflush(stderr);
+	return removed;
+}
+
+static int run_prepfix(void)
+{
+	ensure_staged_dir_real();
+	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix3.done";
+	if (access(done, F_OK) == 0) {
+		stage(0, "prepfix3 already done (staged dir ensured)");
+		return 0;
+	}
+	stage(100, "prepfix3 start (iDroid data prep, /Applications kept as system apps)");
 	static const char *dirs[] = {
 		"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
 		"containers/Data/InternalDaemon", "containers/Bundle/Application",
@@ -675,21 +821,39 @@ static int run_prepfix(void)
 	gp[@"com.apple.arkit.planeEstimation.mlOnANEDevices"] = @NO;
 	stage(104, write_plist_file(gp, gpPath) ? "global managed prefs written" : "global prefs write FAILED");
 
-	/* iDroid stageSystemApps: move staged apps into bundle containers before lsd starts */
-	stage(105, "stageSystemApps begin");
-	stage_system_apps();
-	stage(106, "stageSystemApps done");
-
+	/* Do NOT move /Applications apps: they are real read-only APFS system
+	 * apps and staged_system_apps is now an empty writable dir. Clean only
+	 * the empty metadata containers left by stage486's failed rename. */
+	stage(105, "cleanup empty bundle containers");
+	int removed = cleanup_empty_bundle_containers();
 	char m[160];
-	/* Stop lsd/installd before clearing stale LaunchServices csstore so they
-	 * cannot rewrite it; SpringBoard is killed last after all files are ready. */
-	int kl = kill_by_comm("lsd");
-	snprintf(m, sizeof(m), "killed lsd=%d", kl);
+	snprintf(m, sizeof(m), "removed_empty_containers=%d", removed);
+	stage(106, m);
+
+	/* Collect all target pids in one pass BEFORE killing anything; proc_name
+	 * on a just-killed lsd blocks in the kernel and hung stage486 here. */
+	const char *wants[3] = { "lsd", "installd", "SpringBoard" };
+	struct pid_entry targets[16];
+	int nt = collect_pids(wants, 3, targets, 16);
+	int kl = 0, ki = 0, ks = 0;
+	pid_t sb_pid = 0;
+	for (int i = 0; i < nt; i++) {
+		if (!strcmp(targets[i].name, "lsd")) {
+			fprintf(stderr, "runmigrator: pre-collected lsd pid=%d -> SIGKILL\n", targets[i].pid);
+			kill(targets[i].pid, SIGKILL);
+			kl++;
+		} else if (!strcmp(targets[i].name, "installd")) {
+			fprintf(stderr, "runmigrator: pre-collected installd pid=%d -> SIGKILL\n", targets[i].pid);
+			kill(targets[i].pid, SIGKILL);
+			ki++;
+		} else if (!strcmp(targets[i].name, "SpringBoard")) {
+			sb_pid = targets[i].pid;
+			ks++;
+		}
+	}
+	fflush(stderr);
+	snprintf(m, sizeof(m), "collected=%d killed lsd=%d installd=%d sb_pending=%d", nt, kl, ki, ks);
 	stage(107, m);
-	usleep(200000);
-	int ki = kill_by_comm("installd");
-	snprintf(m, sizeof(m), "killed installd=%d", ki);
-	stage(108, m);
 	usleep(200000);
 
 	/* clear stale LaunchServices csstore in the exact iDroid parent dirs */
@@ -717,11 +881,12 @@ static int run_prepfix(void)
 	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 
-	/* Let launchd respawn lsd/SpringBoard only after the Data volume is ready */
-	int ks = kill_by_comm("SpringBoard");
-	snprintf(m, sizeof(m), "killed SpringBoard=%d", ks);
+	/* Kill the pre-collected SpringBoard pid last (no proc scan after kills) */
+	int ksrc = -1;
+	if (sb_pid > 0) ksrc = kill(sb_pid, SIGKILL);
+	snprintf(m, sizeof(m), "killed SpringBoard pid=%d rc=%d", (int)sb_pid, ksrc);
 	stage(112, m);
-	stage(120, "prepfix2 complete; lsd/installd/SpringBoard will respawn");
+	stage(120, "prepfix3 complete; lsd/installd/SpringBoard will respawn");
 	return 0;
 }
 
