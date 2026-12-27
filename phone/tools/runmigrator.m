@@ -279,88 +279,342 @@ static int run_with_timeout(const char *name, int (*fn)(void), int timeout_sec)
 }
 
 
-static int g_cs_deleted, g_cs_seen, g_cs_err;
-
-static void scan_delete_cs(const char *dir, int depth)
+static void mkdir_p(const char *path, mode_t mode)
 {
-	if (depth > 8) return;
-	DIR *d = opendir(dir);
-	if (!d) {
-		fprintf(stderr, "prepfix: opendir %s errno=%d\n", dir, errno);
+	NSString *p = [NSString stringWithUTF8String:path];
+	NSError *err = nil;
+	BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:p
+		withIntermediateDirectories:YES attributes:nil error:&err];
+	if (!ok) {
+		fprintf(stderr, "prepfix: mkdir_p %s failed: %s\n", path,
+			err ? [[err localizedDescription] UTF8String] : "?");
 		fflush(stderr);
-		g_cs_err++;
-		return;
 	}
-	struct dirent *de;
-	while ((de = readdir(d))) {
-		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-		char p[1024];
-		snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+	chmod(path, mode);
+}
+
+static BOOL write_plist_file(NSDictionary *d, NSString *path)
+{
+	NSError *err = nil;
+	NSData *data = [NSPropertyListSerialization dataWithPropertyList:d
+		format:NSPropertyListBinaryFormat_v1_0 options:0 error:&err];
+	if (!data) {
+		fprintf(stderr, "prepfix: plist serialize %s failed: %s\n", [path UTF8String],
+			err ? [[err localizedDescription] UTF8String] : "?");
+		fflush(stderr);
+		return NO;
+	}
+	[[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+		withIntermediateDirectories:YES attributes:nil error:NULL];
+	BOOL ok = [data writeToFile:path atomically:YES];
+	if (!ok) {
+		fprintf(stderr, "prepfix: plist write %s failed\n", [path UTF8String]);
+		fflush(stderr);
+	}
+	return ok;
+}
+
+static void remove_path(NSString *path)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	BOOL isDir = NO;
+	if ([fm fileExistsAtPath:path isDirectory:&isDir]) {
+		[fm removeItemAtPath:path error:NULL];
+	} else {
+		unlink([path fileSystemRepresentation]);
+	}
+}
+
+static BOOL move_replace(NSString *src, NSString *dst)
+{
+	NSString *parent = [dst stringByDeletingLastPathComponent];
+	[[NSFileManager defaultManager] createDirectoryAtPath:parent
+		withIntermediateDirectories:YES attributes:nil error:NULL];
+	struct stat st;
+	if (lstat([dst fileSystemRepresentation], &st) == 0) {
+		remove_path(dst);
+	}
+	if (rename([src fileSystemRepresentation], [dst fileSystemRepresentation]) != 0) {
+		fprintf(stderr, "prepfix: rename %s -> %s failed errno=%d\n",
+			[src UTF8String], [dst UTF8String], errno);
+		fflush(stderr);
+		return NO;
+	}
+	return YES;
+}
+
+static NSString *read_bundle_id(NSString *appPath)
+{
+	NSString *infoPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+	if (![info isKindOfClass:[NSDictionary class]]) return nil;
+	id bid = info[@"CFBundleIdentifier"];
+	return [bid isKindOfClass:[NSString class]] ? bid : nil;
+}
+
+static NSMutableDictionary *existing_bundle_containers(void)
+{
+	NSMutableDictionary *map = [NSMutableDictionary dictionary];
+	NSString *base = @"/private/var/containers/Bundle/Application";
+	NSError *err = nil;
+	NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:&err];
+	if (!entries) {
+		fprintf(stderr, "prepfix: list %s failed: %s\n", [base UTF8String],
+			err ? [[err localizedDescription] UTF8String] : "?");
+		fflush(stderr);
+		return map;
+	}
+	for (NSString *name in entries) {
+		NSString *dir = [base stringByAppendingPathComponent:name];
 		struct stat st;
-		if (lstat(p, &st) != 0) continue;
-		if (S_ISDIR(st.st_mode)) {
-			scan_delete_cs(p, depth + 1);
-		} else if (strstr(de->d_name, ".csstore")) {
-			g_cs_seen++;
-			fprintf(stderr, "prepfix: csstore %s\n", p);
+		if (lstat([dir fileSystemRepresentation], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+		NSString *metaPath = [dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+		NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+		if (![meta isKindOfClass:[NSDictionary class]]) continue;
+		id bid = meta[@"MCMMetadataIdentifier"];
+		if ([bid isKindOfClass:[NSString class]]) map[bid] = dir;
+	}
+	return map;
+}
+
+static NSString *new_bundle_container(NSString *bundleID)
+{
+	NSString *uuid = [[[NSUUID UUID] UUIDString] uppercaseString];
+	NSString *base = @"/private/var/containers/Bundle/Application";
+	NSString *dir = [base stringByAppendingPathComponent:uuid];
+	mkdir_p([dir fileSystemRepresentation], 0755);
+	NSDictionary *meta = @{
+		@"MCMMetadataActiveDPClass": @(-1),
+		@"MCMMetadataContentClass": @1,
+		@"MCMMetadataCreator": @"com.apple.mobile.installd",
+		@"MCMMetadataIdentifier": bundleID,
+		@"MCMMetadataInfo": @{ @"com.apple.MobileInstallation.ContentProtectionClass": @(-1) },
+		@"MCMMetadataOwnership": @{ @"gid": @33, @"mode": @"u+rwx,g+rx,o+rx", @"uid": @33, @"version": @1 },
+		@"MCMMetadataSchemaVersion": @1,
+		@"MCMMetadataUUID": uuid,
+		@"MCMMetadataVersion": @11,
+	};
+	NSString *metaPath = [dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+	if (!write_plist_file(meta, metaPath)) return nil;
+	return dir;
+}
+
+static int stage_one_app(NSString *src, NSString *appName, NSMutableDictionary *containers,
+	char *outID, size_t outIDLen)
+{
+	NSString *bid = read_bundle_id(src);
+	if (!bid) {
+		fprintf(stderr, "prepfix: stage skip %s (no CFBundleIdentifier)\n", [appName UTF8String]);
+		fflush(stderr);
+		return -1;
+	}
+	if (outID && outIDLen) snprintf(outID, outIDLen, "%s", [bid UTF8String]);
+	NSString *dir = containers[bid];
+	if (!dir) {
+		dir = new_bundle_container(bid);
+		if (!dir) return -2;
+		containers[bid] = dir;
+	}
+	NSString *dst = [dir stringByAppendingPathComponent:appName];
+	if (!move_replace(src, dst)) return -3;
+	return 1;
+}
+
+static int clear_ls_caches(void)
+{
+	static const char *parents[] = {
+		"/private/var/mobile/Containers/Data/InternalDaemon",
+		"/private/var/containers/Data/InternalDaemon",
+		"/private/var/containers/Data/System",
+		NULL
+	};
+	int seen = 0, deleted = 0;
+	for (int i = 0; parents[i]; i++) {
+		DIR *pd = opendir(parents[i]);
+		if (!pd) {
+			fprintf(stderr, "prepfix: cs parent %s errno=%d\n", parents[i], errno);
 			fflush(stderr);
-			if (unlink(p) == 0) g_cs_deleted++;
-			else { fprintf(stderr, "prepfix: unlink %s failed errno=%d\n", p, errno); fflush(stderr); }
+			continue;
+		}
+		struct dirent *pe;
+		while ((pe = readdir(pd))) {
+			if (!strcmp(pe->d_name, ".") || !strcmp(pe->d_name, "..")) continue;
+			char cache[1024];
+			snprintf(cache, sizeof(cache), "%s/%s/Library/Caches", parents[i], pe->d_name);
+			DIR *cd = opendir(cache);
+			if (!cd) continue;
+			struct dirent *ce;
+			while ((ce = readdir(cd))) {
+				const char *nm = ce->d_name;
+				if (!strncmp(nm, "SystemDataOnly-", 15)) nm += 15;
+				size_t len = strlen(nm);
+				if (strncmp(nm, "com.apple.LaunchServices-", 25) != 0) continue;
+				if (len < 9 || strcmp(nm + len - 8, ".csstore") != 0) continue;
+				seen++;
+				char p[1200];
+				snprintf(p, sizeof(p), "%s/%s", cache, ce->d_name);
+				fprintf(stderr, "prepfix: ls csstore %s\n", p);
+				fflush(stderr);
+				if (unlink(p) == 0) deleted++;
+			}
+			closedir(cd);
+		}
+		closedir(pd);
+	}
+	fprintf(stderr, "prepfix: csstore seen=%d deleted=%d\n", seen, deleted);
+	fflush(stderr);
+	return deleted;
+}
+
+static int unlink_if_staged_symlink(NSString *path)
+{
+	struct stat st;
+	if (lstat([path fileSystemRepresentation], &st) != 0) return 0;
+	if (!S_ISLNK(st.st_mode)) return 0;
+	char buf[1024];
+	ssize_t n = readlink([path fileSystemRepresentation], buf, sizeof(buf) - 1);
+	if (n <= 0) return 0;
+	buf[n] = 0;
+	if (strstr(buf, "/staged_system_apps/") == NULL) return 0;
+	if (unlink([path fileSystemRepresentation]) == 0) {
+		fprintf(stderr, "prepfix: unlinked %s -> %s\n", [path UTF8String], buf);
+		fflush(stderr);
+		return 1;
+	}
+	fprintf(stderr, "prepfix: unlink %s failed errno=%d\n", [path UTF8String], errno);
+	fflush(stderr);
+	return -errno;
+}
+
+static void stage_system_apps(void)
+{
+	NSString *staged = @"/private/var/staged_system_apps";
+	NSString *bundles = @"/private/var/containers/Bundle/Application";
+	NSString *pruned = [staged stringByAppendingPathComponent:@".pruned"];
+	mkdir_p([bundles fileSystemRepresentation], 0755);
+	NSMutableDictionary *containers = existing_bundle_containers();
+	fprintf(stderr, "prepfix: existing bundle containers=%lu\n", (unsigned long)containers.count);
+	fflush(stderr);
+
+	NSSet *posters = [NSSet setWithObjects:@"AegirProxyApp.app", @"EmojiPoster.app",
+		@"GradientPoster.app", @"KaleidoscopePosterApp.app", @"PridePosterApp.app",
+		@"UnityPosterApp.app", @"WeatherPosterApp.app", nil];
+
+	int moved = 0, failed = 0, prunedN = 0, skipped = 0;
+	NSError *err = nil;
+	NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:staged error:&err];
+	if (!entries) {
+		fprintf(stderr, "prepfix: list %s failed: %s\n", [staged UTF8String],
+			err ? [[err localizedDescription] UTF8String] : "?");
+		fflush(stderr);
+	} else {
+		fprintf(stderr, "prepfix: staged_system_apps entries=%lu\n", (unsigned long)entries.count);
+		fflush(stderr);
+		for (NSString *name in entries) {
+			if (![name hasSuffix:@".app"]) continue;
+			NSString *src = [staged stringByAppendingPathComponent:name];
+			struct stat st;
+			if (lstat([src fileSystemRepresentation], &st) != 0) continue;
+			if (!S_ISDIR(st.st_mode)) {
+				fprintf(stderr, "prepfix: staged entry not dir: %s\n", [name UTF8String]);
+				fflush(stderr);
+				skipped++;
+				continue;
+			}
+			if ([posters containsObject:name]) {
+				mkdir_p([pruned fileSystemRepresentation], 0755);
+				NSString *dst = [pruned stringByAppendingPathComponent:name];
+				if (move_replace(src, dst)) {
+					prunedN++;
+					fprintf(stderr, "prepfix: pruned %s\n", [name UTF8String]);
+					fflush(stderr);
+				} else failed++;
+				continue;
+			}
+			char bid[256] = {0};
+			int r = stage_one_app(src, name, containers, bid, sizeof(bid));
+			if (r > 0) {
+				moved++;
+				NSString *bidStr = [NSString stringWithUTF8String:bid];
+				NSString *cdir = bidStr ? containers[bidStr] : nil;
+				fprintf(stderr, "prepfix: staged %s -> %s (%s)\n",
+					[name UTF8String], cdir ? [cdir UTF8String] : "?", bid);
+				fflush(stderr);
+			} else {
+				failed++;
+			}
 		}
 	}
-	closedir(d);
+
+	NSArray *apps = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/Applications" error:NULL];
+	int unlinked = 0, unlinkRO = 0;
+	for (NSString *name in apps) {
+		NSString *p = [@"/Applications" stringByAppendingPathComponent:name];
+		int u = unlink_if_staged_symlink(p);
+		if (u > 0) unlinked++;
+		else if (u < 0) unlinkRO++;
+	}
+
+	int placeholderMoved = 0;
+	NSArray *ph = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/System/Library/AppPlaceholders" error:NULL];
+	for (NSString *name in ph) {
+		if (![name hasSuffix:@".app"]) continue;
+		NSString *src = [@"/Applications" stringByAppendingPathComponent:name];
+		struct stat st;
+		if (lstat([src fileSystemRepresentation], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+		char bid[256] = {0};
+		int r = stage_one_app(src, name, containers, bid, sizeof(bid));
+		if (r > 0) placeholderMoved++;
+	}
+	fprintf(stderr, "prepfix: stage summary moved=%d placeholder=%d pruned=%d failed=%d skipped=%d symlink_unlinked=%d symlink_err=%d containers=%lu\n",
+		moved, placeholderMoved, prunedN, failed, skipped, unlinked, unlinkRO, (unsigned long)containers.count);
+	fflush(stderr);
 }
 
 static int run_prepfix(void)
 {
-	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix.done";
+	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix2.done";
 	if (access(done, F_OK) == 0) {
-		stage(0, "prepfix already done");
+		stage(0, "prepfix2 already done");
 		return 0;
 	}
-	stage(70, "prepfix start (iDroid-style data volume preparation)");
-	const char *dirs[] = {
+	stage(100, "prepfix2 start (iDroid full data volume prep + stageSystemApps)");
+	static const char *dirs[] = {
 		"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
-		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
-		"mobile/Media", "root/Library/Preferences", "root/Library/Caches", "db/timezone",
-		"run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags", NULL
+		"containers/Data/InternalDaemon", "containers/Bundle/Application",
+		"mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
+		"root/Library/Preferences", "root/Library/Caches", "db/timezone",
+		"run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags",
+		"preferences/FeatureFlags/Domain", NULL
 	};
 	for (int i = 0; dirs[i]; i++) {
 		char p[512];
 		snprintf(p, sizeof(p), "/private/var/%s", dirs[i]);
-		mkdir(p, 0755);
+		mkdir_p(p, 0755);
 	}
 	chmod("/private/var/tmp", 01777);
 	chmod("/private/var/keybags", 0700);
 
-	/* persona manifest: only create when absent, never overwrite an existing user setup */
-	const char *persona = "/private/var/keybags/persona.kb";
-	if (access(persona, F_OK) != 0) {
-		NSDictionary *pd = @{ @"UsePersonaManifestVersion": @1, @"UsePersonaGenerationID": @1,
-			@"UserPersonaDictionary": @{} };
-		BOOL ok = [pd writeToFile:[NSString stringWithUTF8String:persona] atomically:YES];
-		stage(71, ok ? "persona.kb created" : "persona.kb create FAILED");
-	} else {
-		stage(71, "persona.kb exists");
+	/* timezone symlink like iDroid prepareData */
+	unlink("/private/var/db/timezone/localtime");
+	if (symlink("/usr/share/zoneinfo/UTC", "/private/var/db/timezone/localtime") != 0) {
+		fprintf(stderr, "prepfix: localtime symlink failed errno=%d\n", errno);
+		fflush(stderr);
 	}
 
-	/* com.apple.migration.plist: exact state iDroid writes so DataMigrator is skipped */
-	const char *migpath = "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
-	NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:migpath]];
-	fprintf(stderr, "prepfix: old migration plist=%s\n", old ? [[old description] UTF8String] : "(none)");
-	fflush(stderr);
-	NSDictionary *mig = @{
-		@"DMLastMigrationResults": @{ @"buildVersion": @"24C101", @"success": @YES },
-		@"DMUserDataDisposition": @{ @"EraseIsRapidReturnToService": @NO,
-			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
-		@"LastSystemVersion": @"24C101"
-	};
-	BOOL mok = [mig writeToFile:[NSString stringWithUTF8String:migpath] atomically:YES];
-	stage(72, mok ? "migration.plist marked success=true" : "migration.plist write FAILED");
+	/* persona manifest: create only when absent */
+	NSString *persona = @"/private/var/keybags/persona.kb";
+	if (access([persona fileSystemRepresentation], F_OK) != 0) {
+		NSDictionary *pd = @{ @"UsePersonaManifestVersion": @1, @"UsePersonaGenerationID": @1,
+			@"UserPersonaDictionary": @{} };
+		stage(101, write_plist_file(pd, persona) ? "persona.kb created" : "persona.kb create FAILED");
+	} else {
+		stage(101, "persona.kb exists");
+	}
 
 	/* Setup Assistant already done */
-	const char *pbpath = "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
-	NSMutableDictionary *pb = [NSMutableDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:pbpath]];
+	NSString *pbPath = @"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+	NSMutableDictionary *pb = [NSMutableDictionary dictionaryWithContentsOfFile:pbPath];
 	if (!pb) pb = [NSMutableDictionary dictionary];
 	if (!pb[@"Language"]) pb[@"Language"] = @"en-US";
 	if (!pb[@"Locale"]) pb[@"Locale"] = @"en_US";
@@ -369,33 +623,72 @@ static int run_prepfix(void)
 	pb[@"SetupState"] = @"SetupUsingAssistant";
 	pb[@"SetupVersion"] = @11;
 	pb[@"ForceNoBuddy"] = @YES;
+	pb[@"SetupLastExit"] = [NSDate dateWithTimeIntervalSince1970:1796083200.0];
 	pb[@"setupMigratorVersion"] = @13;
 	pb[@"HSA2UpgradeMiniBuddy3Ran"] = @YES;
 	pb[@"PaymentMiniBuddy4Ran"] = @YES;
-	BOOL pok = [pb writeToFile:[NSString stringWithUTF8String:pbpath] atomically:YES];
-	stage(73, pok ? "purplebuddy marked SetupDone" : "purplebuddy write FAILED");
+	stage(102, write_plist_file(pb, pbPath) ? "purplebuddy marked SetupDone" : "purplebuddy write FAILED");
 
-	/* LaunchServices csstore lives in InternalDaemon / System daemon containers */
-	g_cs_deleted = g_cs_seen = g_cs_err = 0;
-	scan_delete_cs("/private/var/mobile/Containers/Data/InternalDaemon", 0);
-	scan_delete_cs("/private/var/containers/Data/System", 0);
-	scan_delete_cs("/private/var/mobile/Library/Caches", 0);
-	char m[128];
-	snprintf(m, sizeof(m), "csstore seen=%d deleted=%d direrr=%d", g_cs_seen, g_cs_deleted, g_cs_err);
-	stage(74, m);
+	/* managed SpringBoard prefs: skip lock screen + quick home press */
+	NSString *sbPath = @"/private/var/Managed Preferences/mobile/com.apple.springboard.plist";
+	NSMutableDictionary *sb = [NSMutableDictionary dictionaryWithContentsOfFile:sbPath];
+	if (!sb) sb = [NSMutableDictionary dictionary];
+	sb[@"SBDontLockEver"] = @YES;
+	sb[@"SBDisableHomeButtonDoublePress"] = @YES;
+	stage(103, write_plist_file(sb, sbPath) ? "springboard managed prefs written" : "springboard prefs write FAILED");
+
+	/* managed global prefs: 8-bit framebuffer + ARKit plane ML off */
+	NSString *gpPath = @"/private/var/Managed Preferences/mobile/.GlobalPreferences.plist";
+	NSMutableDictionary *gp = [NSMutableDictionary dictionaryWithContentsOfFile:gpPath];
+	if (!gp) gp = [NSMutableDictionary dictionary];
+	gp[@"CAEnableDeepFramebuffer"] = @NO;
+	gp[@"com.apple.arkit.planeEstimation.mlOnANEDevices"] = @NO;
+	stage(104, write_plist_file(gp, gpPath) ? "global managed prefs written" : "global prefs write FAILED");
+
+	/* iDroid stageSystemApps: move staged apps into bundle containers before lsd starts */
+	stage(105, "stageSystemApps begin");
+	stage_system_apps();
+	stage(106, "stageSystemApps done");
+
+	/* clear stale LaunchServices csstore in the exact iDroid parent dirs */
+	int deleted = clear_ls_caches();
+	char m[160];
+	snprintf(m, sizeof(m), "ls caches deleted=%d", deleted);
+	stage(107, m);
+
+	/* com.apple.migration.plist: exact iDroid markMigrated state */
+	NSString *migPath = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist";
+	NSDictionary *mig = @{
+		@"DMLastMigrationResults": @{ @"buildVersion": @"24C101", @"success": @YES },
+		@"DMUserDataDisposition": @{ @"EraseIsRapidReturnToService": @NO,
+			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
+		@"LastSystemVersion": @"24C101"
+	};
+	stage(108, write_plist_file(mig, migPath) ? "migration.plist marked success=true" : "migration.plist write FAILED");
+
+	/* ReplayKit H.264 fallback */
+	NSString *rkPath = @"/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist";
+	NSMutableDictionary *rk = [NSMutableDictionary dictionaryWithContentsOfFile:rkPath];
+	if (!rk) rk = [NSMutableDictionary dictionary];
+	if (!rk[@"recordingHEVC"]) rk[@"recordingHEVC"] = @{ @"Enabled": @NO };
+	write_plist_file(rk, rkPath);
 
 	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 
-	/* Let launchd respawn lsd/SpringBoard with the corrected Data volume state */
+	/* Let launchd respawn lsd/SpringBoard with corrected Data volume */
 	int kl = kill_by_comm("lsd");
 	snprintf(m, sizeof(m), "killed lsd=%d", kl);
-	stage(75, m);
-	usleep(800000);
+	stage(110, m);
+	usleep(300000);
+	int ki = kill_by_comm("installd");
+	snprintf(m, sizeof(m), "killed installd=%d", ki);
+	stage(111, m);
+	usleep(300000);
 	int ks = kill_by_comm("SpringBoard");
 	snprintf(m, sizeof(m), "killed SpringBoard=%d", ks);
-	stage(76, m);
-	stage(80, "prepfix complete; lsd/SpringBoard will respawn");
+	stage(112, m);
+	stage(120, "prepfix2 complete; lsd/installd/SpringBoard will respawn");
 	return 0;
 }
 
