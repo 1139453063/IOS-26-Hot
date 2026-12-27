@@ -22,7 +22,7 @@ static int gSweetWdtInit = -1;
 static int gSweetWdtAttach = -1;
 static int gSweetWdtStart = -1;
 
-static void *
+static void
 sweet_wdt_diag_thread(void *arg)
 {
 	(void)arg;
@@ -31,7 +31,7 @@ sweet_wdt_diag_thread(void *arg)
 	    gSweetWdtInit, gSweetWdtAttach, gSweetWdtStart,
 	    gSweetWatchdogInstance, IOService::getResourceService(),
 	    IOService::getServiceRoot());
-	return NULL;
+	return;
 }
 '''
     s = s.replace(anchor, add, 1)
