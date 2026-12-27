@@ -24,7 +24,7 @@ int main(int argc, char **argv)
 	@autoreleasepool {
 		const char *bundle = argc > 1 ? argv[1] :
 			"/System/Library/DataClassMigrators/00LaunchServicesMigrator.migrator";
-		const char *marker = "/private/var/local/runmigrator.done";
+		const char *marker = "/private/var/mobile/Library/Caches/runmigrator.done";
 		if (access(marker, F_OK) == 0) {
 			return 0;
 		}
