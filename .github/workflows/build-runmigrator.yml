@@ -1,0 +1,33 @@
+name: build-runmigrator
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/**']
+    paths:
+      - "phone/tools/runmigrator.m"
+      - "phone/tools/runmigrator-ents.plist"
+      - ".github/workflows/build-runmigrator.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runmigrator for iOS arm64
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+            -O2 -Wall -fobjc-arc -framework Foundation \
+            -o runmigrator phone/tools/runmigrator.m
+          codesign -f -s - --entitlements phone/tools/runmigrator-ents.plist runmigrator
+          file runmigrator
+          codesign -d --entitlements :- runmigrator || true
+          shasum -a 256 runmigrator
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runmigrator
+          path: runmigrator
+          if-no-files-found: error
