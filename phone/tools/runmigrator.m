@@ -63,6 +63,8 @@ static int proc_action(const char *want, int do_kill)
 					fprintf(stderr, "runmigrator: libproc killing %s pid=%d\n", name, pid);
 					fflush(stderr);
 					kill(pid, SIGKILL);
+					free(pids);
+					return found;
 				}
 			}
 			free(pids);
@@ -92,6 +94,8 @@ static int proc_action(const char *want, int do_kill)
 			fprintf(stderr, "runmigrator: killing %s pid=%d\n", name, pid);
 			fflush(stderr);
 			kill(pid, SIGKILL);
+			free(kp);
+			return found;
 		}
 	}
 	free(kp);
