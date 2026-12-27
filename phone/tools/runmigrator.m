@@ -546,6 +546,20 @@ static void stage_system_apps(void)
 		}
 	}
 
+	/* Poster proxy apps still sitting in /Applications: unlink symlink or prune dir */
+	for (NSString *name in posters) {
+		NSString *p = [@"/Applications" stringByAppendingPathComponent:name];
+		struct stat st;
+		if (lstat([p fileSystemRepresentation], &st) != 0) continue;
+		if (S_ISLNK(st.st_mode)) {
+			unlink([p fileSystemRepresentation]);
+		} else if (S_ISDIR(st.st_mode)) {
+			mkdir_p([pruned fileSystemRepresentation], 0755);
+			NSString *dst = [pruned stringByAppendingPathComponent:name];
+			if (move_replace(p, dst)) prunedN++;
+		}
+	}
+
 	NSArray *apps = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/Applications" error:NULL];
 	int unlinked = 0, unlinkRO = 0;
 	for (NSString *name in apps) {
@@ -558,7 +572,7 @@ static void stage_system_apps(void)
 	int placeholderMoved = 0;
 	NSArray *ph = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/System/Library/AppPlaceholders" error:NULL];
 	for (NSString *name in ph) {
-		if (![name hasSuffix:@".app"]) continue;
+		if (![name hasSuffix:@".app"] || [posters containsObject:name]) continue;
 		NSString *src = [@"/Applications" stringByAppendingPathComponent:name];
 		struct stat st;
 		if (lstat([src fileSystemRepresentation], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
@@ -600,6 +614,22 @@ static int run_prepfix(void)
 	if (symlink("/usr/share/zoneinfo/UTC", "/private/var/db/timezone/localtime") != 0) {
 		fprintf(stderr, "prepfix: localtime symlink failed errno=%d\n", errno);
 		fflush(stderr);
+	}
+
+	/* xART gigalocker marker named by platform UUID like iDroid ensureDeviceIdentity */
+	mkdir_p("/private/xarts", 0755);
+	NSString *xartsDir = @"/private/xarts";
+	NSArray *xgls = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:xartsDir error:NULL];
+	BOOL haveXgl = NO;
+	for (NSString *x in xgls) if ([x hasSuffix:@".gl"]) { haveXgl = YES; break; }
+	if (!haveXgl) {
+		NSString *u = [[[NSUUID UUID] UUIDString] uppercaseString];
+		NSString *xp = [xartsDir stringByAppendingPathComponent:[u stringByAppendingString:@".gl"]];
+		int xfd = open([xp fileSystemRepresentation], O_CREAT | O_WRONLY, 0644);
+		if (xfd >= 0) close(xfd);
+		stage(100, "xarts gigalocker marker created");
+	} else {
+		stage(100, "xarts gigalocker marker exists");
 	}
 
 	/* persona manifest: create only when absent */
