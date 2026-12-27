@@ -730,6 +730,90 @@ static int cleanup_empty_bundle_containers(void)
 	return removed;
 }
 
+/* mobileactivationd's _perform_sydro_data_migration_tasks() aborts its data
+ * migration when the keychain query for com.apple.mobileactivation.ucrt
+ * returns -25291 (errSecNotAvailable), because our bring-up keybag is not a
+ * real iOS keybag.  The proven HFSX bring-up avoided this by seeding the
+ * mobileactivationd Data Ark with the migration-completed flags.  On APFS
+ * /private/var is a fresh ramfs every boot and MCM creates the system
+ * container lazily when mobileactivationd first starts, so wait for that
+ * container and write Library/internal/data_ark.plist as soon as it exists.
+ * The first mobileactivationd spawn may still race the write and crash;
+ * launchd's respawn then picks up the seeded Data Ark. */
+static NSString *find_mobileactivation_container(void)
+{
+	NSString *base = @"/private/var/containers/Data/System";
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray *entries = [fm contentsOfDirectoryAtPath:base error:NULL];
+	for (NSString *name in entries) {
+		if ([name hasPrefix:@"."]) continue;
+		NSString *dir = [base stringByAppendingPathComponent:name];
+		NSString *meta = [dir stringByAppendingPathComponent:
+			@".com.apple.mobile_container_manager.metadata.plist"];
+		NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:meta];
+		if (![d isKindOfClass:[NSDictionary class]]) continue;
+		id ident = d[@"MCMMetadataIdentifier"];
+		if ([ident isKindOfClass:[NSString class]] &&
+		    [ident isEqualToString:@"com.apple.mobileactivationd"]) {
+			return dir;
+		}
+	}
+	return nil;
+}
+
+static BOOL seed_mobileactivation_data_ark(int timeout_sec)
+{
+	NSString *container = nil;
+	int waited_ms = 0;
+	for (;;) {
+		container = find_mobileactivation_container();
+		if (container) break;
+		if (waited_ms >= timeout_sec * 1000) break;
+		if (waited_ms > 0 && waited_ms % 10000 == 0) {
+			NSString *base = @"/private/var/containers/Data/System";
+			NSArray *ents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:NULL];
+			fprintf(stderr, "prepfix: waiting %ds for mobileactivationd container; Data/System entries=%lu\n",
+				waited_ms / 1000, (unsigned long)ents.count);
+			fflush(stderr);
+		}
+		usleep(200000);
+		waited_ms += 200;
+	}
+	if (!container) {
+		fprintf(stderr, "prepfix: mobileactivationd container not found after %ds; data ark NOT seeded\n",
+			timeout_sec);
+		fflush(stderr);
+		return NO;
+	}
+	NSString *dir = [container stringByAppendingPathComponent:@"Library/internal"];
+	mkdir_p([dir fileSystemRepresentation], 0755);
+	chown([dir fileSystemRepresentation], 501, 501);
+	NSString *path = [dir stringByAppendingPathComponent:@"data_ark.plist"];
+	NSDictionary *ark = @{
+		@"-ActivationState": @"Activated",
+		@"-BrickState": @NO,
+		@"-BuildVersion": @"24C101",
+		@"-ProductVersion": @"27.3.1",
+		@"-DataMigrationCompleted": @YES,
+		@"-PreSydroDataMigrationCompleted": @YES
+	};
+	BOOL ok = write_plist_file(ark, path);
+	if (ok) {
+		chmod([path fileSystemRepresentation], 0600);
+		chown([path fileSystemRepresentation], 501, 501);
+		struct stat st;
+		BOOL present = stat([path fileSystemRepresentation], &st) == 0;
+		fprintf(stderr, "prepfix: mobileactivationd container=%s data_ark=%s (waited %dms, size=%lld)\n",
+			[container UTF8String], present ? "seeded" : "MISSING", waited_ms,
+			present ? (long long)st.st_size : -1LL);
+	} else {
+		fprintf(stderr, "prepfix: mobileactivationd container=%s data_ark write FAILED (waited %dms)\n",
+			[container UTF8String], waited_ms);
+	}
+	fflush(stderr);
+	return ok;
+}
+
 static int run_prepfix(void)
 {
 	ensure_staged_dir_real();
@@ -878,14 +962,21 @@ static int run_prepfix(void)
 	if (!rk[@"recordingHEVC"]) rk[@"recordingHEVC"] = @{ @"Enabled": @NO };
 	write_plist_file(rk, rkPath);
 
-	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
-
 	/* Kill the pre-collected SpringBoard pid last (no proc scan after kills) */
 	int ksrc = -1;
 	if (sb_pid > 0) ksrc = kill(sb_pid, SIGKILL);
 	snprintf(m, sizeof(m), "killed SpringBoard pid=%d rc=%d", (int)sb_pid, ksrc);
 	stage(112, m);
+
+	/* Seed mobileactivationd's Data Ark as soon as MCM creates its system
+	 * container (mobileactivationd starts after SpringBoard respawns). */
+	stage(113, "waiting for mobileactivationd container to seed data ark");
+	BOOL ark_ok = seed_mobileactivation_data_ark(1200);
+	snprintf(m, sizeof(m), "mobileactivationd data ark seed %s", ark_ok ? "ok" : "FAILED");
+	stage(114, m);
+
+	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 	stage(120, "prepfix3 complete; lsd/installd/SpringBoard will respawn");
 	return 0;
 }
