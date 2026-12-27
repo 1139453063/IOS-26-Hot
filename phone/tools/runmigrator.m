@@ -28,7 +28,7 @@
 - (void)setContext:(NSDictionary *)c;
 @end
 
-static int kill_by_comm(const char *want)
+static int proc_action(const char *want, int do_kill)
 {
 	int mib[4] = { CTL_KERN, KERN_PROC_ALL, 0, 0 };
 	size_t sz = 0;
@@ -37,19 +37,28 @@ static int kill_by_comm(const char *want)
 	if (!kp) return -3;
 	if (sysctl(mib, 3, kp, &sz, NULL, 0) != 0) { free(kp); return -4; }
 	int n = (int)(sz / sizeof(struct kinfo_proc));
-	int killed = 0;
+	int found = 0;
 	for (int i = 0; i < n; i++) {
 		pid_t pid = kp[i].kp_proc.p_pid;
 		char name[17];
 		memcpy(name, kp[i].kp_proc.p_comm, 16);
 		name[16] = 0;
 		if (strcmp(name, want) != 0 || pid == getpid()) continue;
-		fprintf(stderr, "runmigrator: killing %s pid=%d\n", name, pid);
-		fflush(stderr);
-		if (kill(pid, SIGKILL) == 0) killed++;
+		found++;
+		if (do_kill) {
+			fprintf(stderr, "runmigrator: killing %s pid=%d\n", name, pid);
+			fflush(stderr);
+			kill(pid, SIGKILL);
+		}
 	}
 	free(kp);
-	return killed;
+	return found;
+}
+
+static int kill_by_comm(const char *want)
+{
+	int n = proc_action(want, 1);
+	return n < 0 ? n : n;
 }
 
 static void rm_rf(const char *path)
@@ -228,7 +237,23 @@ int main(int argc, char **argv)
 			stage(0, "marker exists");
 			return 0;
 		}
-		fprintf(stderr, "runmigrator: bundle=%s\n", g_bundle);
+		int lsd_now = proc_action("lsd", 0);
+		if (lsd_now <= 0) {
+			char m0[96];
+			snprintf(m0, sizeof(m0), "waiting for lsd to start rc=%d", lsd_now);
+			stage(0, m0);
+			for (int w = 0; w < 90; w++) {
+				usleep(1000000);
+				lsd_now = proc_action("lsd", 0);
+				if (lsd_now > 0) break;
+			}
+			if (lsd_now <= 0) {
+				stage(0, "lsd never appeared; defer");
+				return 2;
+			}
+			usleep(500000);
+		}
+		fprintf(stderr, "runmigrator: bundle=%s (lsd instances=%d)\n", g_bundle, lsd_now);
 		fflush(stderr);
 		int purged = purge_ls_db();
 		char msg[128];
@@ -237,8 +262,15 @@ int main(int argc, char **argv)
 		int kl = kill_by_comm("lsd");
 		snprintf(msg, sizeof(msg), "killed lsd=%d", kl);
 		stage(2, msg);
-		usleep(2000000);
-		stage(3, "after lsd respawn");
+		int lsd_back = 0;
+		for (int w = 0; w < 60; w++) {
+			usleep(100000);
+			lsd_back = proc_action("lsd", 0);
+			if (lsd_back > 0) break;
+		}
+		snprintf(msg, sizeof(msg), "lsd respawn observed=%d", lsd_back);
+		stage(3, msg);
+		usleep(500000);
 
 		int ok = run_with_timeout("datamigration", attempt_datamigration, 20);
 		if (!ok) {
