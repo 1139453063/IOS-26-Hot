@@ -680,11 +680,22 @@ static int run_prepfix(void)
 	stage_system_apps();
 	stage(106, "stageSystemApps done");
 
+	char m[160];
+	/* Stop lsd/installd before clearing stale LaunchServices csstore so they
+	 * cannot rewrite it; SpringBoard is killed last after all files are ready. */
+	int kl = kill_by_comm("lsd");
+	snprintf(m, sizeof(m), "killed lsd=%d", kl);
+	stage(107, m);
+	usleep(200000);
+	int ki = kill_by_comm("installd");
+	snprintf(m, sizeof(m), "killed installd=%d", ki);
+	stage(108, m);
+	usleep(200000);
+
 	/* clear stale LaunchServices csstore in the exact iDroid parent dirs */
 	int deleted = clear_ls_caches();
-	char m[160];
 	snprintf(m, sizeof(m), "ls caches deleted=%d", deleted);
-	stage(107, m);
+	stage(109, m);
 
 	/* com.apple.migration.plist: exact iDroid markMigrated state */
 	NSString *migPath = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist";
@@ -694,7 +705,7 @@ static int run_prepfix(void)
 			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
 		@"LastSystemVersion": @"24C101"
 	};
-	stage(108, write_plist_file(mig, migPath) ? "migration.plist marked success=true" : "migration.plist write FAILED");
+	stage(110, write_plist_file(mig, migPath) ? "migration.plist marked success=true" : "migration.plist write FAILED");
 
 	/* ReplayKit H.264 fallback */
 	NSString *rkPath = @"/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist";
@@ -706,15 +717,7 @@ static int run_prepfix(void)
 	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 
-	/* Let launchd respawn lsd/SpringBoard with corrected Data volume */
-	int kl = kill_by_comm("lsd");
-	snprintf(m, sizeof(m), "killed lsd=%d", kl);
-	stage(110, m);
-	usleep(300000);
-	int ki = kill_by_comm("installd");
-	snprintf(m, sizeof(m), "killed installd=%d", ki);
-	stage(111, m);
-	usleep(300000);
+	/* Let launchd respawn lsd/SpringBoard only after the Data volume is ready */
 	int ks = kill_by_comm("SpringBoard");
 	snprintf(m, sizeof(m), "killed SpringBoard=%d", ks);
 	stage(112, m);
