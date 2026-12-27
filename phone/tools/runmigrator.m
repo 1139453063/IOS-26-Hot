@@ -278,6 +278,127 @@ static int run_with_timeout(const char *name, int (*fn)(void), int timeout_sec)
 	return 0;
 }
 
+
+static int g_cs_deleted, g_cs_seen, g_cs_err;
+
+static void scan_delete_cs(const char *dir, int depth)
+{
+	if (depth > 8) return;
+	DIR *d = opendir(dir);
+	if (!d) {
+		fprintf(stderr, "prepfix: opendir %s errno=%d\n", dir, errno);
+		fflush(stderr);
+		g_cs_err++;
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(d))) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+		char p[1024];
+		snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+		struct stat st;
+		if (lstat(p, &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) {
+			scan_delete_cs(p, depth + 1);
+		} else if (strstr(de->d_name, ".csstore")) {
+			g_cs_seen++;
+			fprintf(stderr, "prepfix: csstore %s\n", p);
+			fflush(stderr);
+			if (unlink(p) == 0) g_cs_deleted++;
+			else { fprintf(stderr, "prepfix: unlink %s failed errno=%d\n", p, errno); fflush(stderr); }
+		}
+	}
+	closedir(d);
+}
+
+static int run_prepfix(void)
+{
+	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix.done";
+	if (access(done, F_OK) == 0) {
+		stage(0, "prepfix already done");
+		return 0;
+	}
+	stage(70, "prepfix start (iDroid-style data volume preparation)");
+	const char *dirs[] = {
+		"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
+		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
+		"mobile/Media", "root/Library/Preferences", "root/Library/Caches", "db/timezone",
+		"run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags", NULL
+	};
+	for (int i = 0; dirs[i]; i++) {
+		char p[512];
+		snprintf(p, sizeof(p), "/private/var/%s", dirs[i]);
+		mkdir(p, 0755);
+	}
+	chmod("/private/var/tmp", 01777);
+	chmod("/private/var/keybags", 0700);
+
+	/* persona manifest: only create when absent, never overwrite an existing user setup */
+	const char *persona = "/private/var/keybags/persona.kb";
+	if (access(persona, F_OK) != 0) {
+		NSDictionary *pd = @{ @"UsePersonaManifestVersion": @1, @"UsePersonaGenerationID": @1,
+			@"UserPersonaDictionary": @{} };
+		BOOL ok = [pd writeToFile:[NSString stringWithUTF8String:persona] atomically:YES];
+		stage(71, ok ? "persona.kb created" : "persona.kb create FAILED");
+	} else {
+		stage(71, "persona.kb exists");
+	}
+
+	/* com.apple.migration.plist: exact state iDroid writes so DataMigrator is skipped */
+	const char *migpath = "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
+	NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:migpath]];
+	fprintf(stderr, "prepfix: old migration plist=%s\n", old ? [[old description] UTF8String] : "(none)");
+	fflush(stderr);
+	NSDictionary *mig = @{
+		@"DMLastMigrationResults": @{ @"buildVersion": @"24C101", @"success": @YES },
+		@"DMUserDataDisposition": @{ @"EraseIsRapidReturnToService": @NO,
+			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
+		@"LastSystemVersion": @"24C101"
+	};
+	BOOL mok = [mig writeToFile:[NSString stringWithUTF8String:migpath] atomically:YES];
+	stage(72, mok ? "migration.plist marked success=true" : "migration.plist write FAILED");
+
+	/* Setup Assistant already done */
+	const char *pbpath = "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+	NSMutableDictionary *pb = [NSMutableDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:pbpath]];
+	if (!pb) pb = [NSMutableDictionary dictionary];
+	if (!pb[@"Language"]) pb[@"Language"] = @"en-US";
+	if (!pb[@"Locale"]) pb[@"Locale"] = @"en_US";
+	pb[@"SetupDone"] = @YES;
+	pb[@"SetupFinishedAllSteps"] = @YES;
+	pb[@"SetupState"] = @"SetupUsingAssistant";
+	pb[@"SetupVersion"] = @11;
+	pb[@"ForceNoBuddy"] = @YES;
+	pb[@"setupMigratorVersion"] = @13;
+	pb[@"HSA2UpgradeMiniBuddy3Ran"] = @YES;
+	pb[@"PaymentMiniBuddy4Ran"] = @YES;
+	BOOL pok = [pb writeToFile:[NSString stringWithUTF8String:pbpath] atomically:YES];
+	stage(73, pok ? "purplebuddy marked SetupDone" : "purplebuddy write FAILED");
+
+	/* LaunchServices csstore lives in InternalDaemon / System daemon containers */
+	g_cs_deleted = g_cs_seen = g_cs_err = 0;
+	scan_delete_cs("/private/var/mobile/Containers/Data/InternalDaemon", 0);
+	scan_delete_cs("/private/var/containers/Data/System", 0);
+	scan_delete_cs("/private/var/mobile/Library/Caches", 0);
+	char m[128];
+	snprintf(m, sizeof(m), "csstore seen=%d deleted=%d direrr=%d", g_cs_seen, g_cs_deleted, g_cs_err);
+	stage(74, m);
+
+	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
+
+	/* Let launchd respawn lsd/SpringBoard with the corrected Data volume state */
+	int kl = kill_by_comm("lsd");
+	snprintf(m, sizeof(m), "killed lsd=%d", kl);
+	stage(75, m);
+	usleep(800000);
+	int ks = kill_by_comm("SpringBoard");
+	snprintf(m, sizeof(m), "killed SpringBoard=%d", ks);
+	stage(76, m);
+	stage(80, "prepfix complete; lsd/SpringBoard will respawn");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -287,6 +408,7 @@ int main(int argc, char **argv)
 			return attempt_direct_rebuild() ? 0 : 1;
 		}
 		stage(0, "start");
+		if (argc == 1) return run_prepfix();
 		g_bundle = argc > 1 ? argv[1] :
 			"/System/Library/DataClassMigrators/00LaunchServicesMigrator.migrator";
 		g_disp = argc > 2 ? (unsigned)atoi(argv[2]) : 0;
