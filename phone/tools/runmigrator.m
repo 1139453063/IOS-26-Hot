@@ -30,14 +30,51 @@
 
 static int proc_action(const char *want, int do_kill)
 {
+	int found = 0;
+	/* Prefer libproc: sysctl KERN_PROC_ALL is denied on recent iOS. */
+	void *h = dlopen("/usr/lib/libproc.dylib", RTLD_NOW);
+	if (h) {
+		int (*listpids)(void *, int) = (int (*)(void *, int))dlsym(h, "proc_listallpids");
+		int (*pname)(int, char *, int) = (int (*)(int, char *, int))dlsym(h, "proc_name");
+		if (listpids && pname) {
+			int cnt = listpids(NULL, 0);
+			if (cnt > 0) {
+				int cap = cnt + 64;
+				pid_t *pids = malloc(sizeof(pid_t) * cap);
+				int n = listpids(pids, sizeof(pid_t) * cap);
+				for (int i = 0; i < n; i++) {
+					pid_t pid = pids[i];
+					if (pid <= 0 || pid == getpid()) continue;
+					char name[64] = {0};
+					int r = pname(pid, name, sizeof(name) - 1);
+					if (r <= 0) continue;
+					if (strcmp(name, want) != 0) continue;
+					found++;
+					if (do_kill) {
+						fprintf(stderr, "runmigrator: libproc killing %s pid=%d\n", name, pid);
+						fflush(stderr);
+						kill(pid, SIGKILL);
+					}
+				}
+				free(pids);
+				dlclose(h);
+				return found;
+			}
+		}
+		dlclose(h);
+	}
 	int mib[4] = { CTL_KERN, KERN_PROC_ALL, 0, 0 };
 	size_t sz = 0;
-	if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0) return -2;
+	errno = 0;
+	if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0) {
+		fprintf(stderr, "runmigrator: sysctl KERN_PROC_ALL failed errno=%d\n", errno);
+		fflush(stderr);
+		return -2;
+	}
 	struct kinfo_proc *kp = malloc(sz);
 	if (!kp) return -3;
 	if (sysctl(mib, 3, kp, &sz, NULL, 0) != 0) { free(kp); return -4; }
 	int n = (int)(sz / sizeof(struct kinfo_proc));
-	int found = 0;
 	for (int i = 0; i < n; i++) {
 		pid_t pid = kp[i].kp_proc.p_pid;
 		char name[17];
