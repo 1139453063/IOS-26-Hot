@@ -172,6 +172,8 @@ static void stage(int n, const char *s)
 }
 
 #include <sys/wait.h>
+#include <spawn.h>
+extern char **environ;
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -230,17 +232,25 @@ static int attempt_direct_rebuild(void)
 
 static int run_with_timeout(const char *name, int (*fn)(void), int timeout_sec)
 {
-	pid_t p = fork();
-	if (p == 0) {
-		int rc = fn();
-		_exit(rc ? 0 : 1);
-	}
-	if (p < 0) {
-		char msg[64];
-		snprintf(msg, sizeof(msg), "fork failed errno=%d", errno);
+	(void)fn;
+	const char *mode = strcmp(name, "datamigration") == 0 ? "dm" : "direct";
+	const char *self = "/private/var/local/lib/librootfix9.dylib";
+	char *argv[4];
+	argv[0] = (char *)self;
+	argv[1] = (char *)"--child";
+	argv[2] = (char *)mode;
+	argv[3] = NULL;
+	pid_t p = 0;
+	int rc = posix_spawn(&p, self, NULL, NULL, argv, environ);
+	if (rc != 0) {
+		char msg[96];
+		snprintf(msg, sizeof(msg), "posix_spawn(%s) failed rc=%d", mode, rc);
 		stage(30, msg);
 		return 0;
 	}
+	char m[64];
+	snprintf(m, sizeof(m), "%s child pid=%d spawned", name, (int)p);
+	stage(33, m);
 	int status = 0;
 	for (int i = 0; i < timeout_sec * 10; i++) {
 		pid_t w = waitpid(p, &status, WNOHANG);
@@ -254,8 +264,6 @@ static int run_with_timeout(const char *name, int (*fn)(void), int timeout_sec)
 		usleep(100000);
 	}
 	kill(p, SIGKILL);
-	/* Do NOT block in waitpid here: a child stuck in an uninterruptible
-	 * LaunchServices wait may not reap promptly; move on to the other path. */
 	for (int j = 0; j < 10; j++) {
 		if (waitpid(p, &status, WNOHANG) == p) break;
 		usleep(20000);
@@ -270,6 +278,10 @@ int main(int argc, char **argv)
 {
 	@autoreleasepool {
 		setvbuf(stderr, NULL, _IONBF, 0);
+		if (argc > 2 && strcmp(argv[1], "--child") == 0) {
+			if (strcmp(argv[2], "dm") == 0) return attempt_datamigration() ? 0 : 1;
+			return attempt_direct_rebuild() ? 0 : 1;
+		}
 		stage(0, "start");
 		g_bundle = argc > 1 ? argv[1] :
 			"/System/Library/DataClassMigrators/00LaunchServicesMigrator.migrator";
