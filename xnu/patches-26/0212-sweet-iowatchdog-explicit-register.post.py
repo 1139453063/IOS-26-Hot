@@ -88,14 +88,17 @@ else:
 	if (!IODTPlatformExpert::start(provider)) {
 		return false;
 	}
-	{
-		extern "C" void sweet_watchdog_register(void);
-		sweet_watchdog_register();
-	}
+	sweet_watchdog_register();
 '''
     if s.count(old) != 1:
         raise SystemExit("0212: SweetPlatformExpert start anchor count=%d" % s.count(old))
     s = s.replace(old, new, 1)
+    proto = 'extern "C" void sweet_watchdog_register(void);\n\n'
+    start_anchor = 'bool\nSweetPlatformExpert::start(IOService *provider)\n'
+    if proto not in s:
+        if s.count(start_anchor) != 1:
+            raise SystemExit("0212: SweetPlatformExpert start decl count=%d" % s.count(start_anchor))
+        s = s.replace(start_anchor, proto + start_anchor, 1)
     p.write_text(s)
     print("0212: SweetPlatformExpert.cpp patched")
 
