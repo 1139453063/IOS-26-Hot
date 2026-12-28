@@ -1,0 +1,125 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -31,6 +31,7 @@
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
++#include <sys/uio_internal.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
+@@ -437,14 +437,108 @@
++static int
++sweet_ufs_char_rw(dev_t dev, struct uio *uio, bool rd)
++{
++	vm_offset_t stage = 0;
++	uint64_t part_bytes;
++	int error = 0;
++
++	(void)dev;
++	if (!su.ready) {
++		return ENXIO;
++	}
++	if (!rd && !su.writable) {
++		return EROFS;
++	}
++	if (uio_resid(uio) == 0) {
++		return 0;
++	}
++	if (kmem_alloc(kernel_map, &stage, BOUNCE_SIZE,
++	    KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	part_bytes = su.nblocks * UFS_BLOCK;
++
++	while (uio_resid(uio) > 0) {
++		off_t uoff = uio_offset(uio);
++		uint64_t pos, lba;
++		uint32_t skip, want, blocks;
++		char *bounce = (char *)(su.dma + DMA_BOUNCE);
++		char *tmp = (char *)stage;
++
++		if (uoff < 0 || (uint64_t)uoff >= part_bytes) {
++			error = EINVAL;
++			break;
++		}
++		pos = (uint64_t)uoff;
++		lba = pos / UFS_BLOCK;
++		skip = (uint32_t)(pos % UFS_BLOCK);
++		want = (uint32_t)MIN((uint64_t)uio_resid(uio),
++		    (uint64_t)BOUNCE_SIZE - skip);
++		if ((uint64_t)want > part_bytes - pos) {
++			want = (uint32_t)(part_bytes - pos);
++		}
++		if (want == 0) {
++			error = EINVAL;
++			break;
++		}
++		blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++
++		if (rd) {
++			lck_mtx_lock(&sweet_ufs_lock);
++			su.inio = true;
++			error = ufs_read_blocks(su.first_block + lba, blocks);
++			if (!error) {
++				bcopy(bounce, tmp, (size_t)blocks * UFS_BLOCK);
++			}
++			su.inio = false;
++			lck_mtx_unlock(&sweet_ufs_lock);
++			if (error) {
++				break;
++			}
++			error = uiomove(tmp + skip, (int)want, uio);
++			if (error) {
++				break;
++			}
++		} else {
++			if (skip != 0 || (want % UFS_BLOCK) != 0) {
++				lck_mtx_lock(&sweet_ufs_lock);
++				su.inio = true;
++				error = ufs_read_blocks(su.first_block + lba, blocks);
++				if (!error) {
++					bcopy(bounce, tmp, (size_t)blocks * UFS_BLOCK);
++				}
++				su.inio = false;
++				lck_mtx_unlock(&sweet_ufs_lock);
++				if (error) {
++					break;
++				}
++			}
++			error = uiomove(tmp + skip, (int)want, uio);
++			if (error) {
++				break;
++			}
++			lck_mtx_lock(&sweet_ufs_lock);
++			su.inio = true;
++			bcopy(tmp, bounce, (size_t)blocks * UFS_BLOCK);
++			error = ufs_write_blocks(su.first_block + lba, blocks);
++			su.inio = false;
++			lck_mtx_unlock(&sweet_ufs_lock);
++			if (error) {
++				break;
++			}
++		}
++	}
++	kmem_free(kernel_map, stage, BOUNCE_SIZE);
++	return error;
++}
++
+ static int
+ sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++	return sweet_ufs_char_rw(dev, uio, true);
+ }
+ 
+ static int
+ sweet_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	if (!su.writable) {
+-		return EROFS;
+-	}
+-	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++	return sweet_ufs_char_rw(dev, uio, false);
+ }
