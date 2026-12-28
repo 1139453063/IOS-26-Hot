@@ -16,9 +16,12 @@
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <sys/mount.h>
+#include "var_store_blob.h"
 
 @interface DataClassMigrator : NSObject
 + (id)dataClassMigratorForBundleAtPath:(NSString *)path;
@@ -245,6 +248,8 @@ extern char **environ;
 + (instancetype)defaultWorkspace;
 - (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)s internal:(BOOL)i user:(BOOL)u;
 - (void)_LSPrivateNoteMigratorRunning;
+- (BOOL)applicationIsInstalled:(NSString *)bundleID;
+- (NSArray *)allInstalledApplications;
 @end
 
 static const char *g_bundle;
@@ -528,6 +533,85 @@ static int clear_ls_caches(void)
 	return deleted;
 }
 
+/* ---- stage503: adopt the restored LaunchServices csstore into this boot's
+ * lsd container ---------------------------------------------------------
+ * var_store restores /private/var from an earlier boot, csstore included, but
+ * containermanagerd has already made lsd a fresh container (a new UUID) by the
+ * time the load runs, so lsd sees an empty Library/Caches and cold-scans
+ * /Applications (~24 min on sweet's UFS).  Before lsd is killed in stage107,
+ * copy the largest restored csstore of each name (plain and SystemDataOnly-)
+ * into the Library/Caches of every InternalDaemon container whose metadata
+ * says com.apple.lsd, so the lsd launchd starts after stage107 finds a ready
+ * 265-app database. */
+static void adopt_ls_csstore(void)
+{
+	static const char *parents[] = {
+		"/private/var/mobile/Containers/Data/InternalDaemon",
+		"/private/var/containers/Data/InternalDaemon",
+		NULL
+	};
+	NSMutableDictionary *best = [NSMutableDictionary dictionary];
+	NSMutableDictionary *bestSize = [NSMutableDictionary dictionary];
+	int seen = 0;
+	for (int p = 0; parents[p]; p++) {
+		NSArray *ents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[NSString stringWithUTF8String:parents[p]] error:NULL];
+		for (NSString *e in ents) {
+			NSString *cache = [NSString stringWithFormat:@"%s/%@/Library/Caches", parents[p], e];
+			NSArray *fs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache error:NULL];
+			for (NSString *f in fs) {
+				const char *nm = [f UTF8String];
+				const char *base = nm;
+				if (!strncmp(base, "SystemDataOnly-", 15)) base += 15;
+				size_t len = strlen(nm);
+				if (strncmp(base, "com.apple.LaunchServices-", 25) != 0 ||
+				    len < 9 || strcmp(nm + len - 8, ".csstore") != 0)
+					continue;
+				NSString *fp = [cache stringByAppendingPathComponent:f];
+				NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:fp error:NULL];
+				unsigned long long sz = [attr fileSize];
+				seen++;
+				if (!bestSize[f] || [bestSize[f] unsignedLongLongValue] < sz) {
+					bestSize[f] = @(sz);
+					best[f] = fp;
+				}
+			}
+		}
+	}
+	if (best.count == 0) {
+		fprintf(stderr, "prepfix: csstore adopt: no csstore found\n");
+		fflush(stderr);
+		return;
+	}
+	int copied = 0, targets = 0;
+	for (int p = 0; parents[p]; p++) {
+		NSArray *ents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[NSString stringWithUTF8String:parents[p]] error:NULL];
+		for (NSString *e in ents) {
+			NSString *dir = [NSString stringWithFormat:@"%s/%@", parents[p], e];
+			NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:
+				[dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+			if (![meta[@"MCMMetadataIdentifier"] isEqual:@"com.apple.lsd"]) continue;
+			targets++;
+			NSString *cache = [dir stringByAppendingPathComponent:@"Library/Caches"];
+			[[NSFileManager defaultManager] createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:NULL];
+			for (NSString *f in best) {
+				NSString *dst = [cache stringByAppendingPathComponent:f];
+				NSDictionary *ds = [[NSFileManager defaultManager] attributesOfItemAtPath:dst error:NULL];
+				if (ds && [ds fileSize] >= [bestSize[f] unsignedLongLongValue]) continue;
+				[[NSFileManager defaultManager] removeItemAtPath:dst error:NULL];
+				if ([[NSFileManager defaultManager] copyItemAtPath:best[f] toPath:dst error:NULL]) {
+					copied++;
+					fprintf(stderr, "prepfix: csstore adopt: %s -> %s (%llu bytes)\n", [best[f] UTF8String],
+						[dst UTF8String], [bestSize[f] unsignedLongLongValue]);
+					fflush(stderr);
+				}
+			}
+		}
+	}
+	fprintf(stderr, "prepfix: csstore adopt: %d files seen, %lu names, %d lsd containers, %d copies\n",
+		seen, (unsigned long)best.count, targets, copied);
+	fflush(stderr);
+}
+
 static int unlink_if_staged_symlink(NSString *path)
 {
 	struct stat st;
@@ -645,6 +729,190 @@ static void stage_system_apps(void)
 	fprintf(stderr, "prepfix: stage summary moved=%d placeholder=%d pruned=%d failed=%d skipped=%d symlink_unlinked=%d symlink_err=%d containers=%lu\n",
 		moved, placeholderMoved, prunedN, failed, skipped, unlinked, unlinkRO, (unsigned long)containers.count);
 	fflush(stderr);
+}
+
+
+/* ---- stage493: offline system-app staging from the hidden APFS root ----
+ * stage0 mounts a fresh ramfs over /private/var, which hides the real
+ * /private/var/staged_system_apps directory on the read-only APFS root
+ * (52 iOS 27 removable system apps: AppStore, MobileSafari, Photos, ...).
+ * The APFS driver supports a second read-only mount of /dev/ufsroot0 and
+ * shares the already-open device, so we mount the root again below our
+ * ramfs, copy the 52 apps into iDroid-style bundle containers, then restart
+ * installd/lsd so LaunchServices registers them during its first scan. */
+static int copy_tree_at(const char *src, const char *dst,
+	unsigned long long *bytes_out, int *files_out)
+{
+	struct stat st;
+	if (lstat(src, &st) != 0) return -1;
+	if (S_ISLNK(st.st_mode)) {
+		char buf[4096];
+		ssize_t n = readlink(src, buf, sizeof(buf) - 1);
+		if (n <= 0) return -1;
+		buf[n] = 0;
+		unlink(dst);
+		if (symlink(buf, dst) != 0) return -1;
+		(void)lchown(dst, st.st_uid, st.st_gid);
+		(*files_out)++;
+		return 0;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		mkdir(dst, 0755);
+		DIR *d = opendir(src);
+		if (!d) return -1;
+		struct dirent *de;
+		int rc = 0;
+		while ((de = readdir(d))) {
+			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+			char sp[4096], dp[4096];
+			int sn = snprintf(sp, sizeof(sp), "%s/%s", src, de->d_name);
+			int dn = snprintf(dp, sizeof(dp), "%s/%s", dst, de->d_name);
+			if (sn <= 0 || sn >= (int)sizeof(sp) || dn <= 0 || dn >= (int)sizeof(dp)) {
+				rc = -1; break;
+			}
+			if (copy_tree_at(sp, dp, bytes_out, files_out) != 0) { rc = -1; break; }
+		}
+		closedir(d);
+		(void)chown(dst, st.st_uid, st.st_gid);
+		(void)chmod(dst, st.st_mode & 07777);
+		return rc;
+	}
+	if (S_ISREG(st.st_mode)) {
+		int in = open(src, O_RDONLY);
+		if (in < 0) return -1;
+		int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (out < 0) { close(in); return -1; }
+		char *buf = malloc(1 << 20);
+		if (!buf) { close(in); close(out); return -1; }
+		int rc = 0;
+		for (;;) {
+			ssize_t n = read(in, buf, 1 << 20);
+			if (n == 0) break;
+			if (n < 0) { if (errno == EINTR) continue; rc = -1; break; }
+			ssize_t off = 0;
+			while (off < n) {
+				ssize_t w = write(out, buf + off, (size_t)(n - off));
+				if (w < 0) { if (errno == EINTR) continue; rc = -1; break; }
+				off += w;
+			}
+			if (rc != 0) break;
+			*bytes_out += (unsigned long long)n;
+		}
+		free(buf);
+		(void)fchown(out, st.st_uid, st.st_gid);
+		(void)fchmod(out, st.st_mode & 07777);
+		close(out);
+		close(in);
+		if (rc == 0) (*files_out)++;
+		return rc;
+	}
+	return 0;
+}
+
+static int mount_rootfs_ro(NSString **outPath)
+{
+	NSString *mp = @"/private/var/rootfs-ro";
+	mkdir_p("/private/var/rootfs-ro", 0755);
+	struct stat st;
+	NSString *staged = [mp stringByAppendingPathComponent:@"private/var/staged_system_apps"];
+	if (stat([staged fileSystemRepresentation], &st) == 0 && S_ISDIR(st.st_mode)) {
+		fprintf(stderr, "prepfix: rootfs-ro already mounted at %s\n", [mp UTF8String]);
+		fflush(stderr);
+		if (outPath) *outPath = staged;
+		return 0;
+	}
+	errno = 0;
+	int r = mount("apfs", [mp fileSystemRepresentation], MNT_RDONLY, "/dev/ufsroot0");
+	int e = errno;
+	fprintf(stderr, "prepfix: mount apfs /dev/ufsroot0 -> %s rc=%d errno=%d (%s)\n",
+		[mp UTF8String], r, e, strerror(e));
+	fflush(stderr);
+	if (r != 0) return -e;
+	if (stat([staged fileSystemRepresentation], &st) != 0 || !S_ISDIR(st.st_mode)) {
+		fprintf(stderr, "prepfix: rootfs-ro staged_system_apps missing errno=%d\n", errno);
+		fflush(stderr);
+		return -ENOENT;
+	}
+	if (outPath) *outPath = staged;
+	return 0;
+}
+
+static int stage_one_app_copy(const char *src, const char *appName, NSMutableDictionary *containers,
+	char *outID, size_t outIDLen, unsigned long long *bytes_out)
+{
+	@autoreleasepool {
+		NSString *srcs = [NSString stringWithUTF8String:src];
+		NSString *bid = read_bundle_id(srcs);
+		if (!bid) {
+			fprintf(stderr, "prepfix: stagedcopy skip %s (no CFBundleIdentifier)\n", appName);
+			fflush(stderr);
+			return -1;
+		}
+		if (outID && outIDLen) snprintf(outID, outIDLen, "%s", [bid UTF8String]);
+		NSString *dir = containers[bid];
+		if (!dir) {
+			dir = new_bundle_container(bid);
+			if (!dir) return -2;
+			containers[bid] = dir;
+		}
+		NSString *dst = [dir stringByAppendingPathComponent:[NSString stringWithUTF8String:appName]];
+		struct stat dstst;
+		if (lstat([dst fileSystemRepresentation], &dstst) == 0) {
+			fprintf(stderr, "prepfix: stagedcopy skip existing %s\n", appName);
+			fflush(stderr);
+			return 0;
+		}
+		int nf = 0;
+		unsigned long long nb = 0;
+		struct timespec ts0, ts1;
+		clock_gettime(CLOCK_MONOTONIC, &ts0);
+		int cr = copy_tree_at(src, [dst fileSystemRepresentation], &nb, &nf);
+		clock_gettime(CLOCK_MONOTONIC, &ts1);
+		long ms = (ts1.tv_sec - ts0.tv_sec) * 1000 + (ts1.tv_nsec - ts0.tv_nsec) / 1000000;
+		if (bytes_out) *bytes_out += nb;
+		fprintf(stderr, "prepfix: stagedcopy %s -> %s (%s) rc=%d files=%d bytes=%llu ms=%ld\n",
+			appName, [dst UTF8String], [bid UTF8String], cr, nf, nb, ms);
+		fflush(stderr);
+		return cr == 0 ? 1 : -3;
+	}
+}
+
+static int stage_system_apps_from(NSString *staged)
+{
+	NSString *bundles = @"/private/var/containers/Bundle/Application";
+	mkdir_p([bundles fileSystemRepresentation], 0755);
+	NSMutableDictionary *containers = existing_bundle_containers();
+	fprintf(stderr, "prepfix: stagedcopy start source=%s existing_bundle_containers=%lu\n",
+		[staged UTF8String], (unsigned long)containers.count);
+	fflush(stderr);
+	NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:staged error:NULL];
+	if (!entries) {
+		int e = errno;
+		fprintf(stderr, "prepfix: stagedcopy list %s failed errno=%d (%s)\n",
+			[staged UTF8String], e, strerror(e));
+		fflush(stderr);
+		return -1;
+	}
+	int moved = 0, failed = 0, skipped = 0;
+	unsigned long long totalBytes = 0;
+	for (NSString *name in entries) {
+		if (![name hasSuffix:@".app"]) continue;
+		NSString *src = [staged stringByAppendingPathComponent:name];
+		struct stat st;
+		if (lstat([src fileSystemRepresentation], &st) != 0) continue;
+		if (!S_ISDIR(st.st_mode)) { skipped++; continue; }
+		char bid[256] = {0};
+		int r = stage_one_app_copy([src fileSystemRepresentation], [name UTF8String],
+			containers, bid, sizeof(bid), &totalBytes);
+		if (r > 0) moved++;
+		else if (r == 0) skipped++;
+		else failed++;
+	}
+	fprintf(stderr, "prepfix: stagedcopy summary entries=%lu moved=%d skipped=%d failed=%d containers=%lu total_mb=%.1f\n",
+		(unsigned long)entries.count, moved, skipped, failed,
+		(unsigned long)containers.count, totalBytes / (1024.0 * 1024.0));
+	fflush(stderr);
+	return (failed == 0 && moved > 0) ? 0 : (moved > 0 ? -failed : -1);
 }
 
 /* /System/var-skel ships staged_system_apps as a symlink to /Applications on
@@ -814,6 +1082,210 @@ static BOOL seed_mobileactivation_data_ark(int timeout_sec)
 	return ok;
 }
 
+
+/* Post-lsd LaunchServices rebuild: stage489 showed lsd's own initial scan ends
+ * (mtime ~22 min on slow UFS) but SpringBoard still gets nil from
+ * -[FBSApplicationLibrary installedApplicationWithBundleIdentifier:@"com.apple.springboard"],
+ * crashing in -[SBApplicationController initWithTelephonyStateProvider:].
+ * Old HFSX bring-up solved the same class of issue by running lsreg -r
+ * (_LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:YES)
+ * as an entitled helper.  Do that in a background child after lsd is up and
+ * write progress to /private/var/mobile/Library/Caches/sweet-lsfix.log. */
+static void lslog(const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n < 0) return;
+	int fd = open("/private/var/mobile/Library/Caches/sweet-lsfix.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
+	if (fd >= 0) {
+		write(fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+		fsync(fd);
+		close(fd);
+	}
+	fprintf(stderr, "lsfix: %s", buf);
+	fflush(stderr);
+}
+
+static unsigned long ls_count(LSApplicationWorkspace *ws)
+{
+	@try {
+		NSArray *a = [ws allInstalledApplications];
+		return [a isKindOfClass:[NSArray class]] ? (unsigned long)a.count : 999999UL;
+	} @catch (NSException *e) {
+		return 999998UL;
+	}
+}
+
+static void dump_ls_store(void)
+{
+	@autoreleasepool {
+		NSString *base = @"/private/var/mobile/Containers/Data/InternalDaemon";
+		NSFileManager *fm = [NSFileManager defaultManager];
+		NSArray *ents = [fm contentsOfDirectoryAtPath:base error:NULL];
+		lslog("lsstore: %s entries=%lu\n", [base UTF8String], (unsigned long)ents.count);
+		int n = 0;
+		for (NSString *e in ents) {
+			NSString *caches = [base stringByAppendingPathComponent:[e stringByAppendingPathComponent:@"Library/Caches"]];
+			NSArray *fs = [fm contentsOfDirectoryAtPath:caches error:NULL];
+			if (!fs) continue;
+			for (NSString *f in fs) {
+				NSString *name = [f stringByReplacingOccurrencesOfString:@"SystemDataOnly-" withString:@""];
+				if (![name hasPrefix:@"com.apple.LaunchServices-"] || ![name hasSuffix:@".csstore"]) continue;
+				NSString *src = [caches stringByAppendingPathComponent:f];
+				struct stat st;
+				if (stat([src fileSystemRepresentation], &st) == 0) {
+					lslog("lsstore: found %s size=%lld\n", [src UTF8String], (long long)st.st_size);
+					if (n < 4) {
+						NSString *dst = [NSString stringWithFormat:@"/private/var/mobile/Library/Caches/sweet-ls-csstore-%d.bin", n];
+						NSData *d = [NSData dataWithContentsOfFile:src];
+						if (d) {
+							[d writeToFile:dst atomically:NO];
+							lslog("lsstore: copied -> %s (%lu bytes)\n", [dst UTF8String], (unsigned long)d.length);
+							n++;
+						}
+					}
+				}
+			}
+		}
+	}
+}
+static int lsfix_main(void)
+{
+	@autoreleasepool {
+		lslog("start pid=%d\n", (int)getpid());
+		/* lsd is started by launchd around uptime 132s; give it a moment
+		 * after our prepfix finishes (stage 120 ~ uptime 125s). */
+		sleep(12);
+		void *mcs = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW | RTLD_GLOBAL);
+		lslog("dlopen MobileCoreServices=%p err=%s\n", mcs, mcs ? "ok" : (dlerror() ?: "?"));
+		Class wscls = NSClassFromString(@"LSApplicationWorkspace");
+		lslog("LSApplicationWorkspace class=%p\n", wscls);
+		if (!wscls) { sleep(10); wscls = NSClassFromString(@"LSApplicationWorkspace"); }
+		if (!wscls) { lslog("class still nil, abort\n"); return 1; }
+		/* SpringBoard talks to lsd in the mobile (501) user session; as root,
+		 * -[LSApplicationWorkspace defaultWorkspace] blocks forever with no
+		 * per-user lsd for uid 0.  Drop to mobile like old lsreg (LSREG_UID=501)
+		 * before creating the workspace connection. */
+		chmod("/private/var/mobile/Library/Caches/sweet-lsfix.log", 0666);
+		if (setgid(501) != 0 || setuid(501) != 0) {
+			lslog("setuid(501) failed errno=%d\n", errno);
+		} else {
+			lslog("dropped to uid=%d gid=%d\n", (int)getuid(), (int)getgid());
+		}
+		lslog("calling defaultWorkspace as uid=%d\n", (int)getuid());
+		LSApplicationWorkspace *ws = [wscls defaultWorkspace];
+		lslog("workspace=%p initial total=%lu sb=%d\n", ws, ls_count(ws),
+		      ws ? (int)[ws applicationIsInstalled:@"com.apple.springboard"] : -1);
+		if (!ws) return 1;
+		BOOL sb0 = [ws applicationIsInstalled:@"com.apple.springboard"];
+		lslog("initial scan done: sb=%d\n", (int)sb0);
+		if (!sb0) {
+			/* stage492 proved the explicit rebuild call can block forever
+			 * (waiting on installd/MCM state).  stage493 instead stages all
+			 * system apps into bundle containers before lsd starts and lets
+			 * lsd's own initial scan build the database.  Do not call rebuild
+			 * here; only poll briefly and report. */
+			for (int i = 0; i < 15; i++) {
+				if ([ws applicationIsInstalled:@"com.apple.springboard"]) break;
+				usleep(2000000);
+			}
+		}
+		BOOL sb = [ws applicationIsInstalled:@"com.apple.springboard"];
+		lslog("final total=%lu sb=%d\n", ls_count(ws), (int)sb);
+		if (sb) {
+			/* Force a fresh SpringBoard once the database has our record. */
+			int n = proc_action("SpringBoard", 1);
+			lslog("killed SpringBoard n=%d\n", n);
+		}
+		dump_ls_store();
+		lslog("done\n");
+		return sb ? 0 : 2;
+	}
+}
+
+
+/* ---- stage494: ios-hyper-style var_store persistence for /private/var ----
+ * Embedded var_store_sweet binary (compiled from ios-hyper init/var_store.c)
+ * writes /private/var as a two-slot checksummed archive at 16 GiB into
+ * /dev/rufsroot0 (past the 13 GiB APFS image), and unpacks it at boot. */
+static const char *kVarStorePath = "/private/var/local/bin/var_store";
+static const char *kVarStoreLog  = "/private/var/mobile/Library/Caches/sweet-varstore.log";
+
+static int write_var_store_bin(void)
+{
+	mkdir_p("/private/var/local/bin", 0755);
+	int fd = open(kVarStorePath, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0) {
+		fprintf(stderr, "varstore: open %s failed errno=%d\n", kVarStorePath, errno);
+		fflush(stderr);
+		return -errno;
+	}
+	const unsigned char *p = var_store_blob;
+	size_t left = var_store_blob_len;
+	while (left > 0) {
+		ssize_t w = write(fd, p, left);
+		if (w <= 0) { if (w < 0 && errno == EINTR) continue; close(fd); return -errno; }
+		p += w; left -= (size_t)w;
+	}
+	fsync(fd);
+	close(fd);
+	chmod(kVarStorePath, 0755);
+	fprintf(stderr, "varstore: wrote %u bytes to %s\n", var_store_blob_len, kVarStorePath);
+	fflush(stderr);
+	return 0;
+}
+
+static int run_var_store(const char *a1, const char *a2, int timeout_sec, int background, pid_t *pid_out)
+{
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, 1, kVarStoreLog, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	posix_spawn_file_actions_addopen(&fa, 2, kVarStoreLog, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	char *argv[5];
+	int argc = 0;
+	argv[argc++] = (char *)kVarStorePath;
+	if (a1) argv[argc++] = (char *)a1;
+	if (a2) argv[argc++] = (char *)a2;
+	argv[argc] = NULL;
+	pid_t pid = 0;
+	int rc = posix_spawn(&pid, kVarStorePath, &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	if (rc != 0) {
+		fprintf(stderr, "varstore: posix_spawn(%s) failed rc=%d\n", a1 ? a1 : "?", rc);
+		fflush(stderr);
+		return -rc;
+	}
+	if (background) {
+		if (pid_out) *pid_out = pid;
+		fprintf(stderr, "varstore: spawned background pid=%d args=%s %s\n", (int)pid,
+			a1 ? a1 : "", a2 ? a2 : "");
+		fflush(stderr);
+		return 0;
+	}
+	int status = 0;
+	int loops = timeout_sec > 0 ? timeout_sec * 10 : 600;
+	for (int i = 0; i < loops; i++) {
+		pid_t w = waitpid(pid, &status, WNOHANG);
+		if (w == pid) {
+			int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+			fprintf(stderr, "varstore: %s %s exited status=0x%x ok=%d\n",
+				a1 ? a1 : "", a2 ? a2 : "", status, ok);
+			fflush(stderr);
+			return ok ? 0 : -1;
+		}
+		usleep(100000);
+	}
+	fprintf(stderr, "varstore: %s %s TIMEOUT after %ds -> SIGKILL\n", a1 ? a1 : "", a2 ? a2 : "", timeout_sec);
+	fflush(stderr);
+	kill(pid, SIGKILL);
+	waitpid(pid, &status, 0);
+	return -2;
+}
+
 static int run_prepfix(void)
 {
 	ensure_staged_dir_real();
@@ -838,6 +1310,40 @@ static int run_prepfix(void)
 	}
 	chmod("/private/var/tmp", 01777);
 	chmod("/private/var/keybags", 0700);
+
+	/* stage494: first try restoring the persisted /private/var archive
+	 * (ios-hyper var_store in raw flash at 16 GiB) before staging apps. */
+	char sm[256];
+	write_var_store_bin();
+	/* selftest verified on stage498; do not run it on every boot (it writes slot0 raw) */
+	run_var_store("show", NULL, 15, 0, NULL);
+	run_var_store("load", NULL, 1200, 0, NULL);
+	/* load() exits 0 both when it restored a slot and when no store
+	 * exists, so judge by what actually arrived in the ramfs. */
+	int vs_loaded = (existing_bundle_containers().count > 0) ? 1 : 0;
+	snprintf(sm, sizeof(sm), "stage494: var_store load -> restored=%d bundle_containers=%lu",
+		vs_loaded, (unsigned long)existing_bundle_containers().count);
+	stage(129, sm);
+
+	/* stage493: stage the 52 real iOS 27 system apps hidden behind the
+	 * /private/var ramfs into iDroid-style bundle containers. */
+	if (vs_loaded) {
+		stage(130, "stage493 copy skipped: /private/var restored from var_store");
+	} else {
+		stage(130, "stage493: mount rootfs-ro and copy staged_system_apps");
+		NSString *roStaged = nil;
+		int mrc = mount_rootfs_ro(&roStaged);
+		if (mrc == 0 && roStaged) {
+			snprintf(sm, sizeof(sm), "rootfs-ro mounted; staging from %s", [roStaged UTF8String]);
+			stage(131, sm);
+			int src = stage_system_apps_from(roStaged);
+			snprintf(sm, sizeof(sm), "stagedcopy result=%d", src);
+			stage(132, sm);
+		} else {
+			snprintf(sm, sizeof(sm), "rootfs-ro mount FAILED rc=%d", mrc);
+			stage(131, sm);
+		}
+	}
 
 	/* timezone symlink like iDroid prepareData */
 	unlink("/private/var/db/timezone/localtime");
@@ -905,43 +1411,56 @@ static int run_prepfix(void)
 	gp[@"com.apple.arkit.planeEstimation.mlOnANEDevices"] = @NO;
 	stage(104, write_plist_file(gp, gpPath) ? "global managed prefs written" : "global prefs write FAILED");
 
+	/* stage503: hand this boot's lsd the csstore restored from var_store
+	 * (before stage107 kills lsd; see adopt_ls_csstore). */
+	if (vs_loaded) adopt_ls_csstore();
+
 	/* Do NOT move /Applications apps: they are real read-only APFS system
 	 * apps and staged_system_apps is now an empty writable dir. Clean only
 	 * the empty metadata containers left by stage486's failed rename. */
-	stage(105, "cleanup empty bundle containers");
-	int removed = cleanup_empty_bundle_containers();
+	int removed = 0;
+	if (!vs_loaded) {
+		stage(105, "cleanup empty bundle containers");
+		removed = cleanup_empty_bundle_containers();
+	} else {
+		stage(105, "cleanup skipped: persistent var_store restored");
+	}
 	char m[160];
 	snprintf(m, sizeof(m), "removed_empty_containers=%d", removed);
 	stage(106, m);
 
 	/* Collect all target pids in one pass BEFORE killing anything; proc_name
 	 * on a just-killed lsd blocks in the kernel and hung stage486 here. */
-	const char *wants[3] = { "lsd", "installd", "SpringBoard" };
-	struct pid_entry targets[16];
-	int nt = collect_pids(wants, 3, targets, 16);
-	int kl = 0, ki = 0, ks = 0;
+	const char *wants[5] = { "lsd", "installd", "SpringBoard", "containermanagerd", "containermanagerd_system" };
+	struct pid_entry targets[24];
+	int nt = collect_pids(wants, 5, targets, 24);
+	int kl = 0, ki = 0, ks = 0, km = 0;
 	pid_t sb_pid = 0;
 	for (int i = 0; i < nt; i++) {
-		if (!strcmp(targets[i].name, "lsd")) {
-			fprintf(stderr, "runmigrator: pre-collected lsd pid=%d -> SIGKILL\n", targets[i].pid);
-			kill(targets[i].pid, SIGKILL);
-			kl++;
-		} else if (!strcmp(targets[i].name, "installd")) {
-			fprintf(stderr, "runmigrator: pre-collected installd pid=%d -> SIGKILL\n", targets[i].pid);
-			kill(targets[i].pid, SIGKILL);
-			ki++;
-		} else if (!strcmp(targets[i].name, "SpringBoard")) {
+		if (!strcmp(targets[i].name, "SpringBoard")) {
 			sb_pid = targets[i].pid;
 			ks++;
+			continue;
 		}
+		fprintf(stderr, "runmigrator: pre-collected %s pid=%d -> SIGKILL\n", targets[i].name, targets[i].pid);
+		kill(targets[i].pid, SIGKILL);
+		if (!strcmp(targets[i].name, "lsd")) kl++;
+		else if (!strcmp(targets[i].name, "installd")) ki++;
+		else km++;
 	}
 	fflush(stderr);
-	snprintf(m, sizeof(m), "collected=%d killed lsd=%d installd=%d sb_pending=%d", nt, kl, ki, ks);
+	snprintf(m, sizeof(m), "collected=%d killed lsd=%d installd=%d mcm=%d sb_pending=%d", nt, kl, ki, km, ks);
 	stage(107, m);
 	usleep(200000);
 
-	/* clear stale LaunchServices csstore in the exact iDroid parent dirs */
-	int deleted = clear_ls_caches();
+	/* clear stale LaunchServices csstore only on a fresh (non-restored) boot;
+	 * a restored csstore is what makes later boots skip the cold scan. */
+	int deleted = 0;
+	if (!vs_loaded) {
+		deleted = clear_ls_caches();
+	} else {
+		stage(109, "LaunchServices csstore kept from var_store");
+	}
 	snprintf(m, sizeof(m), "ls caches deleted=%d", deleted);
 	stage(109, m);
 
@@ -978,6 +1497,40 @@ static int run_prepfix(void)
 	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 	stage(120, "prepfix3 complete; lsd/installd/SpringBoard will respawn");
+
+	/* Keep this job (and launchd's job slot) alive while an entitled child
+	 * waits for lsd and rebuilds the LaunchServices application database. */
+	const char *selfpath = "/private/var/local/lib/librootfix9.dylib";
+	char *lsargv[4] = { (char *)selfpath, (char *)"--child", (char *)"lsfix", NULL };
+	pid_t lsp = 0;
+	int lsrc = posix_spawn(&lsp, selfpath, NULL, NULL, lsargv, environ);
+	if (lsrc == 0) {
+		stage(121, "lsfix child spawned; waiting");
+		int lst = 0;
+		for (;;) {
+			pid_t w = waitpid(lsp, &lst, 0);
+			if (w == lsp || (w < 0 && errno != EINTR)) break;
+		}
+		int ls_ok = WIFEXITED(lst) && WEXITSTATUS(lst) == 0;
+		snprintf(m, sizeof(m), "lsfix child finished ok=%d status=0x%x", ls_ok, lst);
+		stage(122, m);
+		/* Archive already persisted/validated (slot1 gen6); only save again
+		 * when lsfix reports springboard registration success. */
+		if (ls_ok) {
+			stage(123, "saving /private/var to var_store archive (raw flash slots)");
+			int sv = run_var_store("save", NULL, 1800, 0, NULL);
+			snprintf(m, sizeof(m), "var_store save %s", sv == 0 ? "OK" : "FAILED");
+			stage(124, m);
+			if (sv == 0) {
+				run_var_store("watch", "600", 0, 1, NULL);
+				stage(125, "var_store watcher spawned (every 600s)");
+			}
+		}
+	} else {
+		char lm[64];
+		snprintf(lm, sizeof(lm), "lsfix posix_spawn failed rc=%d", lsrc);
+		stage(121, lm);
+	}
 	return 0;
 }
 
@@ -987,6 +1540,7 @@ int main(int argc, char **argv)
 		setvbuf(stderr, NULL, _IONBF, 0);
 		if (argc > 2 && strcmp(argv[1], "--child") == 0) {
 			if (strcmp(argv[2], "dm") == 0) return attempt_datamigration() ? 0 : 1;
+			if (strcmp(argv[2], "lsfix") == 0) return lsfix_main();
 			return attempt_direct_rebuild() ? 0 : 1;
 		}
 		/* launchd invokes us with the migrator bundle argument, so do not test argc==1 */
