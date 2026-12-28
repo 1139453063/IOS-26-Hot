@@ -1,13 +1,10 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -581,20 +581,118 @@
- 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+@@ -582,18 +582,112 @@
  }
  
-+}
-+
-+static int
+ static int
 +sweet_ufs_char_rw(dev_t dev, struct uio *uio, bool rd)
 +{
 +	vm_offset_t stage = 0;
@@ -104,7 +101,7 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 +	return error;
 +}
 +
- static int
++static int
  sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
  {
 -	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
@@ -118,11 +115,7 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 -		return EROFS;
 -	}
 -	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
--}
 +	return sweet_ufs_char_rw(dev, uio, false);
-+}
-+
-+static const struct bdevsw sweet_ufs_bdevsw = {
+ }
  
  static const struct bdevsw sweet_ufs_bdevsw = {
- 	.d_open     = sweet_ufs_open,
