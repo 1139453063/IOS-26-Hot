@@ -1,15 +1,12 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -31,6 +31,7 @@
- #include <sys/errno.h>
- #include <sys/proc.h>
- #include <sys/uio.h>
-+#include <sys/uio_internal.h>
- #include <miscfs/devfs/devfs.h>
- #include <kern/locks.h>
- #include <machine/machine_routines.h>
-@@ -437,14 +437,108 @@
+@@ -581,20 +581,118 @@
+ 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
++}
++
 +static int
 +sweet_ufs_char_rw(dev_t dev, struct uio *uio, bool rd)
 +{
@@ -121,5 +118,11 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 -		return EROFS;
 -	}
 -	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
+-}
 +	return sweet_ufs_char_rw(dev, uio, false);
- }
++}
++
++static const struct bdevsw sweet_ufs_bdevsw = {
+ 
+ static const struct bdevsw sweet_ufs_bdevsw = {
+ 	.d_open     = sweet_ufs_open,
