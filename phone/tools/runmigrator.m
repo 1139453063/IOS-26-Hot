@@ -543,7 +543,7 @@ static int clear_ls_caches(void)
  * into the Library/Caches of every InternalDaemon container whose metadata
  * says com.apple.lsd, so the lsd launchd starts after stage107 finds a ready
  * 265-app database. */
-static void adopt_ls_csstore(void)
+static void adopt_ls_csstore(NSSet *only)
 {
 	static const char *parents[] = {
 		"/private/var/mobile/Containers/Data/InternalDaemon",
@@ -587,6 +587,7 @@ static void adopt_ls_csstore(void)
 		NSArray *ents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[NSString stringWithUTF8String:parents[p]] error:NULL];
 		for (NSString *e in ents) {
 			NSString *dir = [NSString stringWithFormat:@"%s/%@", parents[p], e];
+			if (only && ![only containsObject:dir]) continue;
 			NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:
 				[dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
 			if (![meta[@"MCMMetadataIdentifier"] isEqual:@"com.apple.lsd"]) continue;
@@ -609,6 +610,51 @@ static void adopt_ls_csstore(void)
 	}
 	fprintf(stderr, "prepfix: csstore adopt: %d files seen, %lu names, %d lsd containers, %d copies\n",
 		seen, (unsigned long)best.count, targets, copied);
+	fflush(stderr);
+}
+
+/* ---- stage504: lsd container census (before/after the stage107 kill) --- */
+static int lsd_keys(NSMutableSet *keys)
+{
+	static const char *parents[] = {
+		"/private/var/mobile/Containers/Data/InternalDaemon",
+		"/private/var/containers/Data/InternalDaemon",
+		NULL
+	};
+	[keys removeAllObjects];
+	for (int p = 0; parents[p]; p++) {
+		NSArray *ents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[NSString stringWithUTF8String:parents[p]] error:NULL];
+		for (NSString *e in ents) {
+			NSString *dir = [NSString stringWithFormat:@"%s/%@", parents[p], e];
+			NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:
+				[dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+			if (![meta[@"MCMMetadataIdentifier"] isEqual:@"com.apple.lsd"]) continue;
+			[keys addObject:dir];
+		}
+	}
+	return (int)keys.count;
+}
+
+static void lsd_dump(NSString *tag)
+{
+	NSMutableSet *ks = [NSMutableSet set];
+	lsd_keys(ks);
+	for (NSString *dir in ks) {
+		NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:
+			[dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+		NSString *uuid = meta[@"MCMMetadataUUID"] ?: @"?";
+		NSString *cache = [dir stringByAppendingPathComponent:@"Library/Caches"];
+		NSArray *fs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache error:NULL];
+		NSMutableArray *sizes = [NSMutableArray array];
+		for (NSString *f in fs) {
+			if ([f rangeOfString:@"LaunchServices"].location == NSNotFound) continue;
+			NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:[cache stringByAppendingPathComponent:f] error:NULL];
+			[sizes addObject:[NSString stringWithFormat:@"%@:%llu", f, [attr fileSize]]];
+		}
+		fprintf(stderr, "prepfix: lsd dump[%s]: %s uuid=%s caches=[%s]\n", [tag UTF8String], [dir UTF8String],
+			[uuid UTF8String], [[sizes componentsJoinedByString:@","] UTF8String]);
+	}
+	fprintf(stderr, "prepfix: lsd dump[%s]: total=%lu\n", [tag UTF8String], (unsigned long)ks.count);
 	fflush(stderr);
 }
 
@@ -1411,9 +1457,12 @@ static int run_prepfix(void)
 	gp[@"com.apple.arkit.planeEstimation.mlOnANEDevices"] = @NO;
 	stage(104, write_plist_file(gp, gpPath) ? "global managed prefs written" : "global prefs write FAILED");
 
-	/* stage503: hand this boot's lsd the csstore restored from var_store
-	 * (before stage107 kills lsd; see adopt_ls_csstore). */
-	if (vs_loaded) adopt_ls_csstore();
+	/* stage503/504: census of lsd containers; then hand the restored csstore
+	 * to every existing lsd container (before stage107 kills lsd). */
+	NSMutableSet *pre_kill_lsd = [NSMutableSet set];
+	lsd_keys(pre_kill_lsd);
+	lsd_dump(@"pre-kill");
+	if (vs_loaded) adopt_ls_csstore(nil);
 
 	/* Do NOT move /Applications apps: they are real read-only APFS system
 	 * apps and staged_system_apps is now an empty writable dir. Clean only
@@ -1497,6 +1546,29 @@ static int run_prepfix(void)
 	int fd = open(done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 	stage(120, "prepfix3 complete; lsd/installd/SpringBoard will respawn");
+	if (vs_loaded) {
+		/* stage504: containermanagerd was SIGKILLed at stage107 and respawned;
+		 * the new instance may give the respawned lsd yet another container
+		 * (new UUID).  Wait for a container that was not there before the
+		 * kill, then hand it the restored csstore too, before lsfix calls
+		 * defaultWorkspace. */
+		NSMutableSet *cur = [NSMutableSet set];
+		NSMutableSet *fresh = [NSMutableSet set];
+		int waited = 0;
+		for (waited = 0; waited < 240; waited++) {
+			lsd_keys(cur);
+			[fresh removeAllObjects];
+			for (NSString *k in cur) if (![pre_kill_lsd containsObject:k]) [fresh addObject:k];
+			if (fresh.count) break;
+			usleep(500000);
+		}
+		fprintf(stderr, "prepfix: stage504 post-kill wait: %.1fs prekill=%lu cur=%lu new=%lu\n",
+			waited / 2.0, (unsigned long)pre_kill_lsd.count, (unsigned long)cur.count, (unsigned long)fresh.count);
+		fflush(stderr);
+		if (fresh.count) adopt_ls_csstore(fresh);
+		lsd_dump(@"post-kill");
+	}
+
 
 	/* Keep this job (and launchd's job slot) alive while an entitled child
 	 * waits for lsd and rebuilds the LaunchServices application database. */
