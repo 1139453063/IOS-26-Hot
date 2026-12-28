@@ -1547,33 +1547,17 @@ static int run_prepfix(void)
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 	stage(120, "prepfix3 complete; lsd/installd/SpringBoard will respawn");
 	if (vs_loaded) {
-		/* stage505: same check as stage504 (did the respawned containermanagerd
-		 * make yet another lsd container after the stage107 kill?), but
-		 * bounded and logged: at most 30 checks of 1 s, a line every 5. */
-		NSMutableSet *cur = [NSMutableSet set];
-		NSMutableSet *fresh = [NSMutableSet set];
-		int iters = 0, found_at = 0;
-		for (iters = 1; iters <= 30; iters++) {
-			if (iters == 1 || iters % 5 == 0) {
-				fprintf(stderr, "prepfix: stage505 wait: iter=%d starting lsd_keys\n", iters);
-				fflush(stderr);
-			}
-			lsd_keys(cur);
-			[fresh removeAllObjects];
-			for (NSString *k in cur) if (![pre_kill_lsd containsObject:k]) [fresh addObject:k];
-			if (iters == 1 || iters % 5 == 0) {
-				fprintf(stderr, "prepfix: stage505 wait: iter=%d cur=%lu new=%lu\n",
-					iters, (unsigned long)cur.count, (unsigned long)fresh.count);
-				fflush(stderr);
-			}
-			if (fresh.count) { found_at = iters; break; }
-			if (iters < 30) sleep(1);
-		}
-		fprintf(stderr, "prepfix: stage505 post-kill wait done: iters=%d found_at=%d cur=%lu new=%lu\n",
-			iters, found_at, (unsigned long)cur.count, (unsigned long)fresh.count);
+		/* stage507: stage504's post-kill lsd_keys() census hung the migrator
+		 * (stage120 was its last log line while lsd[182] came up fine and was
+		 * seen idle in its run loop at 369.9s and serving XPC requests at
+		 * 489.9s/729.9s).  The pre-kill adopt already put the restored csstore
+		 * into this boot's lsd container (7D8ED67C), so skip the post-kill
+		 * census entirely and go straight to lsfix after a short logged sleep. */
+		fprintf(stderr, "prepfix: stage507 skipping post-kill lsd census; sleep 5\n");
 		fflush(stderr);
-		if (fresh.count) adopt_ls_csstore(fresh);
-		lsd_dump(@"post-kill");
+		sleep(5);
+		fprintf(stderr, "prepfix: stage507 sleep done; spawning lsfix now\n");
+		fflush(stderr);
 	}
 
 
