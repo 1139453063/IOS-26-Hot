@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <sys/types.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
+#include <pthread.h>
 #include "var_store_blob.h"
 
 @interface DataClassMigrator : NSObject
@@ -1410,6 +1412,70 @@ static void bench_run(void)
 			snprintf(b, sizeof(b), "bench: hw.ncpu=%d", ncpu);
 			stage(706, b);
 		}
+	}
+
+	/* stage511: break the ObjC slowness into its parts */
+	{
+		unsigned long a = 0;
+		NSString *cs = @"abcdefgh";
+		t0 = bench_now();
+		for (int i = 0; i < 200000; i++) a += [cs length];
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: msgsend [s length] 2e5 %.3fs (%.0f ns/op) a=%lu", t1 - t0, (t1 - t0) * 1e9 / 200000.0, a);
+		stage(710, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { NSObject *o = [[NSObject alloc] init]; a += o ? 1 : 0; }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: alloc-init NSObject 2e4 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 20000.0);
+		stage(711, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { void *p = malloc(48); a += p ? 1 : 0; free(p); }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: malloc48+free 2e4 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 20000.0);
+		stage(712, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { @autoreleasepool { a += i & 1; } }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: empty @autoreleasepool 2e4 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 20000.0);
+		stage(713, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 200; i++) { @autoreleasepool { NSString *s = [NSString stringWithFormat:@"v%d", i]; a += [s length]; } }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: swf first 200 %.3fs (%.1f us/op)", t1 - t0, (t1 - t0) * 1e6 / 200.0);
+		stage(714, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { @autoreleasepool { NSString *s = [NSString stringWithFormat:@"v%d", i]; a += [s length]; } }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: swf steady 2e4 %.3fs (%.1f us/op)", t1 - t0, (t1 - t0) * 1e6 / 20000.0);
+		stage(715, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { NSString *s = [NSString stringWithFormat:@"v%d", i]; a += [s length]; }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: swf no-pool 2e4 %.3fs (%.1f us/op)", t1 - t0, (t1 - t0) * 1e6 / 20000.0);
+		stage(716, b);
+
+		void *pm = mmap(NULL, 8u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+		if (pm != MAP_FAILED) {
+			t0 = bench_now();
+			for (int i = 0; i < 2048; i++) ((volatile char *)pm)[i * 4096] = 1;
+			t1 = bench_now();
+			snprintf(b, sizeof(b), "bench: pagefault 2048 anon pages %.3fs (%.1f us/page)", t1 - t0, (t1 - t0) * 1e6 / 2048.0);
+			stage(717, b);
+			munmap(pm, 8u << 20);
+		}
+
+		pthread_mutex_t bm = PTHREAD_MUTEX_INITIALIZER;
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) { pthread_mutex_lock(&bm); pthread_mutex_unlock(&bm); }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: pthread mutex lock/unlock 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(718, b);
 	}
 	fflush(stderr);
 }
