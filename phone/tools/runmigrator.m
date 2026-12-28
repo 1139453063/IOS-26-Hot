@@ -1547,23 +1547,30 @@ static int run_prepfix(void)
 	if (fd >= 0) { write(fd, "done\n", 5); close(fd); }
 	stage(120, "prepfix3 complete; lsd/installd/SpringBoard will respawn");
 	if (vs_loaded) {
-		/* stage504: containermanagerd was SIGKILLed at stage107 and respawned;
-		 * the new instance may give the respawned lsd yet another container
-		 * (new UUID).  Wait for a container that was not there before the
-		 * kill, then hand it the restored csstore too, before lsfix calls
-		 * defaultWorkspace. */
+		/* stage505: same check as stage504 (did the respawned containermanagerd
+		 * make yet another lsd container after the stage107 kill?), but
+		 * bounded and logged: at most 30 checks of 1 s, a line every 5. */
 		NSMutableSet *cur = [NSMutableSet set];
 		NSMutableSet *fresh = [NSMutableSet set];
-		int waited = 0;
-		for (waited = 0; waited < 240; waited++) {
+		int iters = 0, found_at = 0;
+		for (iters = 1; iters <= 30; iters++) {
+			if (iters == 1 || iters % 5 == 0) {
+				fprintf(stderr, "prepfix: stage505 wait: iter=%d starting lsd_keys\n", iters);
+				fflush(stderr);
+			}
 			lsd_keys(cur);
 			[fresh removeAllObjects];
 			for (NSString *k in cur) if (![pre_kill_lsd containsObject:k]) [fresh addObject:k];
-			if (fresh.count) break;
-			usleep(500000);
+			if (iters == 1 || iters % 5 == 0) {
+				fprintf(stderr, "prepfix: stage505 wait: iter=%d cur=%lu new=%lu\n",
+					iters, (unsigned long)cur.count, (unsigned long)fresh.count);
+				fflush(stderr);
+			}
+			if (fresh.count) { found_at = iters; break; }
+			if (iters < 30) sleep(1);
 		}
-		fprintf(stderr, "prepfix: stage504 post-kill wait: %.1fs prekill=%lu cur=%lu new=%lu\n",
-			waited / 2.0, (unsigned long)pre_kill_lsd.count, (unsigned long)cur.count, (unsigned long)fresh.count);
+		fprintf(stderr, "prepfix: stage505 post-kill wait done: iters=%d found_at=%d cur=%lu new=%lu\n",
+			iters, found_at, (unsigned long)cur.count, (unsigned long)fresh.count);
 		fflush(stderr);
 		if (fresh.count) adopt_ls_csstore(fresh);
 		lsd_dump(@"post-kill");
