@@ -1332,6 +1332,88 @@ static int run_var_store(const char *a1, const char *a2, int timeout_sec, int ba
 	return -2;
 }
 
+
+/* stage510: userland speed probes. Quantify how slow pure ALU, syscalls,
+ * ObjC message sends and file IO are, to pin down the "everything is 30-100x
+ * slower than expected" mystery (LS rebuild 25-40min, lsfix defaultWorkspace
+ * enumeration crawling for tens of minutes). */
+static unsigned long long bench_loop(unsigned long long x)
+{
+	for (int i = 0; i < 20000000; i++) x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+	return x;
+}
+
+static double bench_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void bench_run(void)
+{
+	char b[256];
+	unsigned long long sink = 0;
+
+	double t0 = bench_now();
+	sink ^= bench_loop(88172645463325252ULL);
+	double t1 = bench_now();
+	snprintf(b, sizeof(b), "bench: intloop 2e7 %.3fs (%.1f Mops/s) sink=%llu", t1 - t0, 20.0 / (t1 - t0 + 1e-9), sink);
+	stage(700, b);
+
+	t0 = bench_now();
+	for (int i = 0; i < 100000; i++) sink += (unsigned long long)getpid();
+	t1 = bench_now();
+	snprintf(b, sizeof(b), "bench: getpid 1e5 %.3fs (%.0f/s)", t1 - t0, 1e5 / (t1 - t0 + 1e-9));
+	stage(701, b);
+
+	t0 = bench_now();
+	int okn = 0;
+	for (int i = 0; i < 200; i++) {
+		int fd = open("/System/Library/CoreServices/SystemVersion.plist", O_RDONLY);
+		if (fd >= 0) {
+			char buf[512];
+			if (read(fd, buf, sizeof(buf)) > 0) okn++;
+			close(fd);
+		}
+	}
+	t1 = bench_now();
+	snprintf(b, sizeof(b), "bench: fileread200 %.3fs ok=%d", t1 - t0, okn);
+	stage(702, b);
+
+	t0 = bench_now();
+	unsigned long acc = 0;
+	for (int i = 0; i < 20000; i++) {
+		@autoreleasepool {
+			NSString *s = [NSString stringWithFormat:@"v%d", i];
+			acc += (unsigned long)[s length];
+		}
+	}
+	t1 = bench_now();
+	snprintf(b, sizeof(b), "bench: objc2e4 stringWithFormat %.3fs acc=%lu", t1 - t0, acc);
+	stage(703, b);
+
+	{
+		unsigned long long v = 0;
+		size_t sz = sizeof(v);
+		if (sysctlbyname("hw.cpufrequency", &v, &sz, NULL, 0) == 0) {
+			snprintf(b, sizeof(b), "bench: hw.cpufrequency=%llu Hz", v);
+			stage(704, b);
+		}
+		sz = sizeof(v); v = 0;
+		if (sysctlbyname("hw.cpufrequency_max", &v, &sz, NULL, 0) == 0) {
+			snprintf(b, sizeof(b), "bench: hw.cpufrequency_max=%llu Hz", v);
+			stage(705, b);
+		}
+		int ncpu = 0; sz = sizeof(ncpu);
+		if (sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0) == 0) {
+			snprintf(b, sizeof(b), "bench: hw.ncpu=%d", ncpu);
+			stage(706, b);
+		}
+	}
+	fflush(stderr);
+}
+
 static int run_prepfix(void)
 {
 	ensure_staged_dir_real();
@@ -1341,6 +1423,7 @@ static int run_prepfix(void)
 		return 0;
 	}
 	stage(100, "prepfix3 start (iDroid data prep, /Applications kept as system apps)");
+	bench_run();
 	static const char *dirs[] = {
 		"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
 		"containers/Data/InternalDaemon", "containers/Bundle/Application",
