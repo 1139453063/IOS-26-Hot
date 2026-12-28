@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -582,18 +582,112 @@
+@@ -582,18 +582,122 @@
  }
  
  static int
@@ -115,7 +115,16 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 -		return EROFS;
 -	}
 -	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
-+	return sweet_ufs_char_rw(dev, uio, false);
++	int error = sweet_ufs_char_rw(dev, uio, false);
++
++	if (error == 0) {
++		lck_mtx_lock(&sweet_ufs_lock);
++		su.inio = true;
++		error = ufs_sync_cache();
++		su.inio = false;
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++	return error;
  }
  
  static const struct bdevsw sweet_ufs_bdevsw = {
