@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..806dead
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,455 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -396,35 +396,13 @@ index 0000000..806dead
 +		break;
 +	case kSweetFBSwapEnd: {
 +		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
-+		size_t insz = args->structureInputSize;
 +		if (args->structureInputDescriptor != NULL ||
-+		    insz < SWEET_FB_SWAP_REC_SIZE) {
++		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
 +			ret = kIOReturnBadArgument;
 +			break;
 +		}
-+		if (insz >= 0x6e0) {
-+			/* iOS 27 IOMobileFramebuffer transaction is 0x6e0 bytes with the
-+			 * classic fields shifted by +0x48; normalize to the 0x46c layout
-+			 * consumed by swap()/present(). */
-+			const uint8_t *raw = args->structureInput;
-+			static uint32_t sweet_rec27_logs;
-+			bzero(rec, sizeof(rec));
-+			memcpy(rec + 0x50, raw + 0x98, 4);	/* swap id */
-+			memcpy(rec + 0x54, raw + 0x9c, 16);	/* 4 IOSurface ids */
-+			memcpy(rec + 0x64, raw + 0xac, 64);	/* rect a, 4 layers */
-+			memcpy(rec + 0xc4, raw + 0x10c, 64);	/* rect b, 4 layers */
-+			memcpy(rec + 0x104, raw + 0x14c, 4);	/* enabled layer mask */
-+			if (sweet_rec27_logs < 4) {
-+				sweet_rec27_logs++;
-+				IOLog("SWEET FB: rec27 sz %u swap %u mask 0x%x id %x,%x,%x,%x\n",
-+				    (unsigned)insz, get32(raw, 0x98), get32(raw, 0x14c),
-+				    get32(raw, 0x9c), get32(raw, 0xa0), get32(raw, 0xa4), get32(raw, 0xa8));
-+			}
-+			fFB->swap(rec);
-+		} else {
-+			memcpy(rec, args->structureInput, sizeof(rec));
-+			fFB->swap(rec);
-+		}
++		memcpy(rec, args->structureInput, sizeof(rec));
++		fFB->swap(rec);
 +		break;
 +	}
 +	case kSweetFBGetID:
