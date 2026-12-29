@@ -24,7 +24,12 @@
 #include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern pmap_paddr_t kvtophys(vm_offset_t va);
+extern addr64_t kvtophys(vm_offset_t va);
+void sweet_display_init(void);
+int sweet_display_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t pg_size);
+int sweet_display_show(uint64_t key, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch);
+void sweet_display_off(void);
+void sweet_display_clean_surface(uintptr_t kva, uint32_t len);
 extern volatile uint32_t sweet_backlight_alpha;
 
 /* SM8150 display blocks (offsets verified against sm8150-sde.dtsi). */
@@ -138,7 +143,7 @@ dd_clean_tables(unsigned first, unsigned count)
 static void
 dd_probe_mdp(void)
 {
-	uint32_t ctl = dd.mdp + DD_CTL0;
+	vm_offset_t ctl = dd.mdp + DD_CTL0;
 
 	printf("SWEET DD: MDP hw=%#x ctl_top=%#x flush=%#x start=%#x layer0=%#x ext0=%#x intf=%#x\n",
 	    dd_rd(dd.mdp, 0x0), dd_rd(ctl, 0x14), dd_rd(ctl, 0x18), dd_rd(ctl, 0x1c),
@@ -261,8 +266,9 @@ sweet_display_init(void)
 
 	PE_current_console(&video);
 	printf("SWEET DD: pe fb phys=%#llx %ux%u stride=%u panel=%ux%u board=%s\n",
-	    (unsigned long long)video.v_baseAddr, video.v_width, video.v_height,
-	    video.v_rowBytes, dd.panel_w, dd.panel_h, b->name);
+	    (unsigned long long)video.v_baseAddr, (unsigned)video.v_width,
+	    (unsigned)video.v_height, (unsigned)video.v_rowBytes,
+	    dd.panel_w, dd.panel_h, b->name);
 
 	dd.mdp = ml_io_map((vm_offset_t)dd.mdp_phys, DD_MDP_SIZE);
 	if (dd.mdp == 0) {
@@ -363,9 +369,10 @@ dd_setup(void)
 
 	/* Keep slot L3 tables already filled by sweet_display_map_surface(); only
 	 * the two root tables are (re)built here. */
-	memset(&dd_tables[0][0], 0, 2u * 4096u);
+	memset(&dd_tables[0][0], 0, sizeof(dd_tables[0]));
+	memset(&dd_tables[1][0], 0, sizeof(dd_tables[1]));
 	for (unsigned n = 0; n < DD_TABLES; n++) {
-		dd_table_pa[n] = (uint64_t)kvtophys((vm_offset_t)(uintptr_t)&dd_tables[n][0]);
+		dd_table_pa[n] = kvtophys((vm_offset_t)(uintptr_t)&dd_tables[n][0]);
 		if (dd_table_pa[n] == 0 || (dd_table_pa[n] & 0xfffull) != 0) {
 			printf("SWEET DD: table %u PA %#llx bad\n", n,
 			    (unsigned long long)dd_table_pa[n]);
@@ -444,17 +451,17 @@ dd_slot_find(uint64_t key)
 }
 
 int
-sweet_display_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size)
+sweet_display_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t pg_size)
 {
 	uint64_t bytes;
 	uint32_t per, n4k;
 	int s;
 
-	if (!dd.mdp_ok || pages == NULL || npages == 0 || page_size < 0x1000 ||
-	    (page_size & 0xfffu) != 0 || key == 0) {
+	if (!dd.mdp_ok || pages == NULL || npages == 0 || pg_size < 0x1000 ||
+	    (pg_size & 0xfffu) != 0 || key == 0) {
 		return -1;
 	}
-	bytes = (uint64_t)npages * page_size;
+	bytes = (uint64_t)npages * pg_size;
 	if (bytes == 0 || bytes > DD_SLOT_BYTES) {
 		return -1;
 	}
@@ -484,11 +491,14 @@ sweet_display_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, 
 	dd.slot[s].used = dd.frames + 1;
 	dd.slot[s].bytes = (uint32_t)bytes;
 	/* clear all L3 tables of the slot, then expand 4K mappings */
-	memset(&dd_tables[2 + (unsigned)s * DD_SLOT_TABLES][0], 0, DD_SLOT_TABLES * 4096u);
-	if (page_size != 0x1000 && page_size != 0x4000) {
+	for (unsigned t = 0; t < DD_SLOT_TABLES; t++) {
+		memset(&dd_tables[2 + (unsigned)s * DD_SLOT_TABLES + t][0], 0,
+		    sizeof(dd_tables[0]));
+	}
+	if (pg_size != 0x1000 && pg_size != 0x4000) {
 		return -1;
 	}
-	per = page_size >> 12; /* 1 (4 KB) or 4 (16 KB XNU pages) */
+	per = pg_size >> 12; /* 1 (4 KB) or 4 (16 KB XNU pages) */
 	n4k = (uint32_t)(bytes >> 12);
 	for (uint32_t i = 0; i < n4k; i++) {
 		uint64_t base_pa = pages[i / per];
