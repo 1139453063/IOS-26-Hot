@@ -1233,7 +1233,7 @@ static int lsfix_main(void)
 		lslog("start pid=%d fast=%d\n", (int)getpid(), fast);
 		/* lsd is started by launchd around uptime 57-132s; give it a moment
 		 * after we kill it.  Fast boot only needs the respawned lsd. */
-		sleep(fast ? 10 : 12);
+		sleep(fast ? 2 : 12);
 		void *mcs = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW | RTLD_GLOBAL);
 		lslog("dlopen MobileCoreServices=%p err=%s\n", mcs, mcs ? "ok" : (dlerror() ?: "?"));
 		Class wscls = NSClassFromString(@"LSApplicationWorkspace");
@@ -1722,7 +1722,22 @@ static int run_fast_boot_after_restore(void)
 	int kl = proc_action("lsd", 1);
 	snprintf(m, sizeof(m), "fastboot killed lsd=%d (SpringBoard waits for lsfix)", kl);
 	stage(107, m);
-	usleep(300000);
+	/* Launchd throttles the respawned lsd for ~10s.  Calling
+	 * -[LSApplicationWorkspace defaultWorkspace] before the new lsd has
+	 * registered its XPC service makes that call block forever.  Wait
+	 * until a new lsd pid is visible, then give it a few seconds to
+	 * finish bootstrap registration before spawning lsfix. */
+	usleep(500000);
+	int new_lsd_pid = 0, lsd_waited_ms = 0;
+	for (int i = 0; i < 60; i++) {
+		new_lsd_pid = proc_action("lsd", 0);
+		if (new_lsd_pid > 0) break;
+		usleep(500000);
+		lsd_waited_ms += 500;
+	}
+	stage(107, (new_lsd_pid > 0) ? "fastboot lsd respawned; waiting for XPC ready"
+	                              : "fastboot lsd respawn NOT seen after 30s");
+	sleep(new_lsd_pid > 0 ? 4 : 2);
 
 	setenv("SWEET_LSFIX_FAST", "1", 1);
 	const char *selfpath = "/private/var/local/lib/librootfix9.dylib";
