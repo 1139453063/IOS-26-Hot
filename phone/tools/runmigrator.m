@@ -23,6 +23,8 @@
 #include <sys/mount.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <mach/mach_time.h>
+#include <os/lock.h>
 #include "var_store_blob.h"
 
 @interface DataClassMigrator : NSObject
@@ -1352,6 +1354,34 @@ static double bench_now(void)
 	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+static void emu_stat(int n, const char *tag)
+{
+	char buf[384];
+	size_t sz = sizeof(buf) - 1;
+	if (sysctlbyname("kern.sweet.emu_stats", buf, &sz, NULL, 0) != 0 &&
+	    sysctlbyname("machdep.sweet_emu_stats", buf, &sz, NULL, 0) != 0) {
+		stage(n, "emu: sysctl unavailable");
+		return;
+	}
+	if (sz >= sizeof(buf)) sz = sizeof(buf) - 1;
+	buf[sz] = 0;
+	char out[512];
+	snprintf(out, sizeof(out), "emu %s: %s", tag, buf);
+	stage(n, out);
+}
+
+static __attribute__((noinline)) unsigned long tiny_call(unsigned long x)
+{
+	return x + 1;
+}
+
+static long raw_sys_getpid(void)
+{
+	register long x0 __asm__("x0") = 0;
+	__asm__ volatile("mov x16, #20\n\tsvc #0x80" : "+r"(x0) : : "x16", "memory", "cc");
+	return x0;
+}
+
 static void bench_run(void)
 {
 	char b[256];
@@ -1476,6 +1506,128 @@ static void bench_run(void)
 		t1 = bench_now();
 		snprintf(b, sizeof(b), "bench: pthread mutex lock/unlock 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
 		stage(718, b);
+	}
+
+	/* stage512: syscall / primitive / emulator-trap attribution */
+	{
+		unsigned long a2 = 0;
+		emu_stat(720, "bench512 start");
+
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) a2 += (unsigned long)raw_sys_getpid();
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: raw svc getpid 1e5 %.3fs (%.0f ns/op) a=%lu", t1 - t0, (t1 - t0) * 1e9 / 100000.0, a2);
+		stage(721, b);
+		emu_stat(722, "after raw_sys");
+
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) a2 += (unsigned long)mach_absolute_time();
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: mach_absolute_time 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(723, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) a2 += (unsigned long)clock_gettime(CLOCK_MONOTONIC, &(struct timespec){0});
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: clock_gettime 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(724, b);
+
+		t0 = bench_now();
+		for (int i = 0; i < 1000000; i++) a2 += tiny_call((unsigned long)i);
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: noinline tiny_call 1e6 %.3fs (%.1f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 1e6);
+		stage(725, b);
+		emu_stat(726, "after tiny_call");
+
+		static __thread long tls_v;
+		t0 = bench_now();
+		for (int i = 0; i < 1000000; i++) { tls_v += i; a2 += (unsigned long)tls_v; }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: TLS __thread add 1e6 %.3fs (%.1f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 1e6);
+		stage(727, b);
+
+		static volatile long atom_v;
+		t0 = bench_now();
+		for (int i = 0; i < 1000000; i++) a2 += (unsigned long)__atomic_fetch_add(&atom_v, 1, __ATOMIC_RELAXED);
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: atomic fetch_add 1e6 %.3fs (%.1f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 1e6);
+		stage(728, b);
+		emu_stat(729, "after atomic");
+
+		os_unfair_lock ul = OS_UNFAIR_LOCK_INIT;
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) { os_unfair_lock_lock(&ul); os_unfair_lock_unlock(&ul); }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: os_unfair_lock 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(730, b);
+		emu_stat(731, "after unfair_lock");
+
+		pthread_key_t pk;
+		pthread_key_create(&pk, NULL);
+		pthread_setspecific(pk, (void *)0x1234);
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) a2 += (unsigned long)pthread_getspecific(pk);
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: pthread_getspecific 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(732, b);
+
+		void *volatile pv = NULL;
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { void *p = malloc(48); pv = p; a2 += (unsigned long)pv; free(p); }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: malloc48+free guarded 2e4 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 20000.0);
+		stage(733, b);
+		emu_stat(734, "after malloc");
+
+		volatile char mbuf[64]; volatile char msrc[64]; mbuf[0] = 1; msrc[0] = 2;
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) { memcpy((void *)mbuf, (const void *)msrc, 64); a2 += (unsigned)mbuf[0]; }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench: memcpy64 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(735, b);
+
+		NSString *cs2 = @"abcdefgh";
+		emu_stat(736, "before msgsend");
+		t0 = bench_now();
+		for (int i = 0; i < 200000; i++) a2 += (unsigned long)[cs2 length];
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench512: msgsend 2e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 200000.0);
+		stage(737, b);
+		emu_stat(738, "after msgsend");
+
+		emu_stat(739, "before alloc");
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { NSObject *o = [[NSObject alloc] init]; a2 += o ? 1 : 0; }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench512: alloc-init 2e4 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 20000.0);
+		stage(740, b);
+		emu_stat(741, "after alloc");
+
+		emu_stat(742, "before pool");
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { @autoreleasepool { a2 += (unsigned long)(i & 1); } }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench512: empty pool 2e4 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 20000.0);
+		stage(743, b);
+		emu_stat(744, "after pool");
+
+		pthread_mutex_t bm2 = PTHREAD_MUTEX_INITIALIZER;
+		emu_stat(745, "before mutex");
+		t0 = bench_now();
+		for (int i = 0; i < 100000; i++) { pthread_mutex_lock(&bm2); pthread_mutex_unlock(&bm2); }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench512: mutex 1e5 %.3fs (%.0f ns/op)", t1 - t0, (t1 - t0) * 1e9 / 100000.0);
+		stage(746, b);
+		emu_stat(747, "after mutex");
+
+		emu_stat(748, "before swf");
+		t0 = bench_now();
+		for (int i = 0; i < 20000; i++) { @autoreleasepool { NSString *s = [NSString stringWithFormat:@"v%d", i]; a2 += (unsigned long)[s length]; } }
+		t1 = bench_now();
+		snprintf(b, sizeof(b), "bench512: swf 2e4 %.3fs (%.1f us/op)", t1 - t0, (t1 - t0) * 1e6 / 20000.0);
+		stage(749, b);
+		emu_stat(750, "after swf");
+		(void)a2;
 	}
 	fflush(stderr);
 }
