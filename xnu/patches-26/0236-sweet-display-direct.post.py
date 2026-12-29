@@ -137,3 +137,4 @@ sub(f,
     "\tif (fForceCPU) {\n")
 
 print("0236: SweetFramebuffer direct scanout hook patched")
+# stage537.1: VIG0 BGRA format/unpack/op_mode programmed in display.c
