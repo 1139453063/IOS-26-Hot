@@ -233,8 +233,8 @@ hot_early_init(void)
 	if (done) {
 		return;
 	}
-	if (name == NULL || strcmp(name, "launchd.darwin") != 0) {
-		return;
+	if (name == NULL) {
+		name = "?";
 	}
 	done = true;
 
