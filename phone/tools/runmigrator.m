@@ -1666,20 +1666,43 @@ static int run_fast_boot_after_restore(void)
 	char m[192];
 
 	stage(90, "stage524: early-restored fast boot (skip prepfix3; no foreground var_store save)");
-	/* lsd is already running by the time this job starts (~64s).  Give its
-	 * fresh InternalDaemon container a moment to exist, then seed the latest
-	 * restored csstore into every lsd container (the historical ones and the
-	 * new one) before restarting only lsd.  SpringBoard is left alone here;
-	 * lsfix will restart it once after lsd serves the adopted database. */
-	for (int i = 0; i < 20; i++) {
+	/* stage525: do not race ahead of lsd's fresh InternalDaemon container.
+	 * At migrator start only the archived historical lsd containers exist;
+	 * lsd itself starts a couple of seconds later and creates a new empty
+	 * container.  If we adopt before that, the fresh container stays empty
+	 * and the respawned lsd cold-scans all apps.  Wait until lsd is up and
+	 * a com.apple.lsd container directory newer than varstore-restored
+	 * exists, then seed every container (including the fresh one). */
+	struct stat markst;
+	time_t mark_t = 0;
+	if (stat("/private/var/local/varstore-restored", &markst) == 0) {
+		mark_t = markst.st_mtime;
+	}
+	int waited_ms = 0, fresh = 0, lsd_up = 0;
+	for (int i = 0; i < 80; i++) {
+		lsd_up = proc_action("lsd", 0);
 		NSMutableSet *ks = [NSMutableSet set];
 		lsd_keys(ks);
-		if (ks.count > 0 && proc_action("lsd", 0) > 0) {
+		for (NSString *dir in ks) {
+			struct stat dst;
+			if (stat([dir fileSystemRepresentation], &dst) == 0 &&
+			    (mark_t == 0 || dst.st_mtime >= mark_t)) {
+				fresh = 1;
+				break;
+			}
+		}
+		if (lsd_up > 0 && fresh) {
 			break;
 		}
 		usleep(200000);
+		waited_ms += 200;
 	}
-	usleep(500000);
+	snprintf(m, sizeof(m), "stage525 fast: wait fresh lsd container fresh=%d lsd_up=%d waited=%dms",
+		fresh, lsd_up, waited_ms);
+	stage(91, m);
+	if (!fresh) {
+		usleep(1000000);
+	}
 	{
 		NSMutableSet *ks = [NSMutableSet set];
 		lsd_keys(ks);
