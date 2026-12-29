@@ -23,6 +23,7 @@
 #include <sys/mount.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <time.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include "var_store_blob.h"
@@ -231,16 +232,26 @@ static int purge_ls_db(void)
 	return total < 0 ? 0 : total;
 }
 
+static double mono_seconds(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 static void stage(int n, const char *s)
 {
+	double t = mono_seconds();
 	int fd = open("/private/var/mobile/r.stage", O_CREAT | O_WRONLY | O_TRUNC, 0644);
 	if (fd >= 0) {
-		char buf[128];
-		int len = snprintf(buf, sizeof(buf), "%d %s\n", n, s ? s : "");
+		char buf[192];
+		int len = snprintf(buf, sizeof(buf), "%d [t=%.2f] %s\n", n, t, s ? s : "");
 		if (len > 0) write(fd, buf, (size_t)len);
 		close(fd);
 	}
-	fprintf(stderr, "runmigrator stage %d: %s\n", n, s ? s : "");
+	fprintf(stderr, "runmigrator stage %d: [t=%.2f] %s\n", n, t, s ? s : "");
 	fflush(stderr);
 }
 
@@ -1165,6 +1176,13 @@ static BOOL seed_mobileactivation_data_ark(int timeout_sec)
  * (_LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:YES)
  * as an entitled helper.  Do that in a background child after lsd is up and
  * write progress to /private/var/mobile/Library/Caches/sweet-lsfix.log. */
+static double lsmono_seconds(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 static void lslog(const char *fmt, ...)
 {
 	char buf[1024];
@@ -1173,13 +1191,17 @@ static void lslog(const char *fmt, ...)
 	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	if (n < 0) return;
+	char tb[1088];
+	int tn = snprintf(tb, sizeof(tb), "[t=%.2f] %s", lsmono_seconds(), buf);
+	if (tn < 0) return;
+	if (tn >= (int)sizeof(tb)) tn = (int)sizeof(tb) - 1;
 	int fd = open("/private/var/mobile/Library/Caches/sweet-lsfix.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
 	if (fd >= 0) {
-		write(fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+		write(fd, tb, (size_t)tn);
 		fsync(fd);
 		close(fd);
 	}
-	fprintf(stderr, "lsfix: %s", buf);
+	fprintf(stderr, "lsfix: %s", tb);
 	fflush(stderr);
 }
 
@@ -1689,9 +1711,20 @@ static int run_fast_boot_after_restore(void)
 	 * and the respawned lsd cold-scans all apps.  Wait until lsd is up and
 	 * a com.apple.lsd container directory newer than varstore-restored
 	 * exists, then seed every container (including the fresh one). */
-	int waited_ms = 0, fresh = 0, lsd_up = 0;
-	for (int i = 0; i < 25; i++) {
-		lsd_up = proc_action("lsd", 0);
+	int waited_ms = 0, fresh = 0, lsd_up = proc_action("lsd", 0);
+	/* stage529: all 7 restored lsd containers already carry csstore on the
+	 * fast path (stage528 log fresh=0 waited=5000ms).  The old 25x200ms poll
+	 * plus unconditional 1s sleep only added a fixed 6s before adopt.  Check
+	 * once; at most wait briefly for lsd itself to appear. */
+	if (lsd_up <= 0) {
+		for (int i = 0; i < 10; i++) {
+			usleep(100000);
+			waited_ms += 100;
+			lsd_up = proc_action("lsd", 0);
+			if (lsd_up > 0) break;
+		}
+	}
+	{
 		NSMutableSet *ks = [NSMutableSet set];
 		lsd_keys(ks);
 		for (NSString *dir in ks) {
@@ -1700,18 +1733,10 @@ static int run_fast_boot_after_restore(void)
 				break;
 			}
 		}
-		if (lsd_up > 0 && fresh) {
-			break;
-		}
-		usleep(200000);
-		waited_ms += 200;
 	}
-	snprintf(m, sizeof(m), "stage525 fast: wait fresh empty lsd container fresh=%d lsd_up=%d waited=%dms",
+	snprintf(m, sizeof(m), "stage529 fast: lsd container check fresh=%d lsd_up=%d waited=%dms",
 		fresh, lsd_up, waited_ms);
 	stage(91, m);
-	if (!fresh) {
-		usleep(1000000);
-	}
 	{
 		NSMutableSet *ks = [NSMutableSet set];
 		lsd_keys(ks);

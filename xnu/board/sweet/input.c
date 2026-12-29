@@ -154,8 +154,16 @@ nx_keys_thread(void *arg, wait_result_t result)
 	bool ok1 = nx_spmi_read(agpio, NEX3_BOARD->key_gpio1_reg, &g1);
 	bool ok6 = nx_spmi_read(agpio, NEX3_BOARD->key_gpio6_reg, &g6);
 	int vd = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u);
+	uint8_t g1m = 0, g1p = 0, g1e = 0, g6m = 0, g6p = 0, g6e = 0, g1v = 0, g6v = 0;
+	bool c1 = nx_spmi_read(agpio, 0xc040, &g1m) && nx_spmi_read(agpio, 0xc041, &g1v) &&
+	    nx_spmi_read(agpio, 0xc042, &g1p) && nx_spmi_read(agpio, 0xc046, &g1e);
+	bool c6 = nx_spmi_read(agpio, 0xc540, &g6m) && nx_spmi_read(agpio, 0xc541, &g6v) &&
+	    nx_spmi_read(agpio, 0xc542, &g6p) && nx_spmi_read(agpio, 0xc546, &g6e);
 	printf("NEX3 KEYS: pon-apid=%u gpio-apid=%u pon=%#x/%d g1=%#x/%d g6=%#x/%d tlmm96-down=%d\n",
 	    apon, agpio, pon, okp, g1, ok1, g6, ok6, vd);
+	printf("NEX3 KEYS: cfg g1 ok=%d mode=%02x vin=%02x pull=%02x en=%02x | g6 ok=%d mode=%02x vin=%02x pull=%02x en=%02x\n",
+	    c1, g1m, g1v, g1p, g1e, c6, g6m, g6v, g6p, g6e);
+	uint32_t kpolls = 0;
 	for (;;) {
 		int now[3];
 		okp = nx_spmi_read(apon, NEX3_BOARD->key_pon_reg, &pon);
@@ -179,6 +187,10 @@ nx_keys_thread(void *arg, wait_result_t result)
 				    k, state[k], pon, g1, g6);
 				sweet_hid_key(k, state[k]);
 			}
+		}
+		if ((++kpolls % 500u) == 0) {
+			printf("NEX3 KEYS: hb polls=%u pon=%#x/%d g1=%#x/%d g6=%#x/%d vd=%d state=%d%d%d\n",
+			    kpolls, pon, okp, g1, ok1, g6, ok6, vd, state[0], state[1], state[2]);
 		}
 		nx_wait_ms(NEX3_BOARD->key_poll_ms);
 	}
@@ -412,7 +424,12 @@ sec_read_retry(uint8_t reg, uint8_t *out, unsigned n)
 
 static uint8_t nx_touch_events_printed;
 static uint32_t nx_touch_coords, nx_touch_errors;
-static int nx_touch_maxx, nx_touch_maxy;
+static int nx_touch_maxx, nx_touch_maxy;      /* screen-space max (1079/2255) */
+static int nx_touch_rawx = 1439, nx_touch_rawy = 3119; /* chip raw max, panel info overrides */
+static int nx_rail_core_rc = -999, nx_rail_avdd_rc = -999;
+static int nx_diag_r22, nx_diag_r52, nx_diag_r21, nx_diag_r55, nx_diag_r23, nx_diag_r30, nx_diag_r10;
+static unsigned nx_diag_id52 = 0xeeeeee, nx_diag_boot = 0xee, nx_diag_panelx, nx_diag_panely;
+static uint8_t nx_touch_last[8];
 
 static void
 nx_touch_event(const uint8_t *b)
@@ -421,13 +438,21 @@ nx_touch_event(const uint8_t *b)
 	if (eid == 0) {
 		unsigned action = b[0] >> 6;
 		unsigned tid = (b[0] >> 2) & 0xfu;
-		int x = ((unsigned)b[1] << 4) | (b[3] >> 4);
-		int y = ((unsigned)b[2] << 4) | (b[3] & 0xfu);
+		int rx = ((unsigned)b[1] << 4) | (b[3] >> 4);
+		int ry = ((unsigned)b[2] << 4) | (b[3] & 0xfu);
+		int x = rx, y = ry;
+		if (nx_touch_rawx > 0 && nx_touch_rawy > 0 &&
+		    nx_touch_maxx > 0 && nx_touch_maxy > 0) {
+			/* chip raw space -> NEX3 panel pixel space expected by SweetHIDTouch */
+			x = (int)(((long long)rx * nx_touch_maxx + nx_touch_rawx / 2) / nx_touch_rawx);
+			y = (int)(((long long)ry * nx_touch_maxy + nx_touch_rawy / 2) / nx_touch_rawy);
+		}
+		if (x < 0) x = 0; else if (x > nx_touch_maxx) x = nx_touch_maxx;
+		if (y < 0) y = 0; else if (y > nx_touch_maxy) y = nx_touch_maxy;
 		if (nx_touch_events_printed < 120) {
 			nx_touch_events_printed++;
-			printf("NEX3 TOUCH: coord act=%u tid=%u x=%d y=%d z=%u raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
-			    action, tid, x, y, b[6] & 0x3f,
-			    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+			printf("NEX3 TOUCH: coord act=%u tid=%u raw=%d,%d -> %d,%d z=%u b=%02x %02x %02x %02x\n",
+			    action, tid, rx, ry, x, y, b[6] & 0x3f, b[0], b[1], b[2], b[3]);
 		}
 		if (tid >= 1 && tid <= 10) {
 			int f = (int)tid - 1;
@@ -459,6 +484,7 @@ nx_touch_poll(void)
 	if (ev[0] == 0) {
 		return;
 	}
+	for (int i = 0; i < 8; ++i) nx_touch_last[i] = ev[i];
 	unsigned left = ev[7] & 0x3fu;
 	nx_touch_event(ev);
 	if (left > 0 && left <= 31) {
@@ -481,12 +507,12 @@ nx_touch_thread(void *arg, wait_result_t result)
 	(void)arg;
 	(void)result;
 
-	/* rails: PM8150 L14 1.8V (vcc_i2c), L17 2.856V (avdd_pwr) */
-	int e14 = sweet_rpmh_vreg_enable(NEX3_BOARD->touch_rail_core, NEX3_BOARD->touch_rail_core_mv);
-	int e17 = sweet_rpmh_vreg_enable(NEX3_BOARD->touch_rail_avdd, NEX3_BOARD->touch_rail_avdd_mv);
-	printf("NEX3 TOUCH: rpmh l14=%d l17=%d\n", e14, e17);
+	/* rails were voted synchronously in nx_touch_init() before GPU/other RPMh users */
+	printf("NEX3 TOUCH: rails(core=%d avdd=%d) sda=%d scl=%d irq=%d rst=%d\n",
+	    nx_rail_core_rc, nx_rail_avdd_rc,
+	    bb_level(NEX3_TP_SDA), bb_level(NEX3_TP_SCL), bb_level(NEX3_TP_IRQ), bb_level(NEX3_TP_RESET));
 
-	/* reset: assert low, wait, release high, wait 100 ms for chip boot */
+	/* reset: assert low, wait, release high, wait 140 ms for chip boot */
 	nx_gpio_out(NEX3_TP_RESET, false, 3);
 	delay(NEX3_BOARD->touch_reset_low_us);
 	nx_gpio_out(NEX3_TP_RESET, true, 3);
@@ -528,6 +554,7 @@ nx_touch_thread(void *arg, wait_result_t result)
 
 	id22[0] = 0xee;
 	r22 = sec_read_retry(0x22, id22, 5);
+	nx_diag_r22 = r22;
 	printf("NEX3 TOUCH: probe sda=%u scl=%u rc=%d id22=%02x %02x %02x %02x %02x\n",
 	    nx_sda, nx_scl, r22, id22[0], id22[1], id22[2], id22[3], id22[4]);
 
@@ -539,10 +566,16 @@ nx_touch_thread(void *arg, wait_result_t result)
 	boot = 0xee;
 	r55 = sec_read_retry(0x55, &boot, 1);
 	raf = sec_read_retry(0xaf, tsst, 4);
+	nx_diag_r52 = r52; nx_diag_r21 = r21; nx_diag_r55 = r55;
+	nx_diag_id52 = ((unsigned)id52[0] << 16) | ((unsigned)id52[1] << 8) | id52[2];
+	nx_diag_boot = boot;
 	printf("NEX3 TOUCH: id52 rc=%d %02x %02x %02x | integ rc=%d %02x | boot rc=%d %02x | ts rc=%d %02x %02x %02x %02x\n",
 	    r52, id52[0], id52[1], id52[2], r21, integ, r55, boot,
 	    raf, tsst[0], tsst[1], tsst[2], tsst[3]);
 	r23 = sec_read_retry(0x23, panel, 11);
+	nx_diag_r23 = r23;
+	nx_diag_panelx = ((unsigned)panel[0] << 8) | panel[1];
+	nx_diag_panely = ((unsigned)panel[2] << 8) | panel[3];
 	printf("NEX3 TOUCH: panel rc=%d rX=%u rY=%u nTX=%u nRX=%u raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    r23, ((unsigned)panel[0] << 8) | panel[1], ((unsigned)panel[2] << 8) | panel[3],
 	    panel[8], panel[9], panel[0], panel[1], panel[2], panel[3], panel[4],
@@ -551,25 +584,33 @@ nx_touch_thread(void *arg, wait_result_t result)
 	printf("NEX3 TOUCH: core-config rc=%d %02x %02x %02x %02x\n",
 	    r24, rd[0], rd[1], rd[2], rd[3]);
 
-	if (((unsigned)panel[0] << 8 | panel[1]) > 0) {
-		nx_touch_maxx = ((unsigned)panel[0] << 8 | panel[1]) - 1;
+	if (r23 == 0 && nx_diag_panelx > 0 && nx_diag_panely > 0) {
+		nx_touch_rawx = (int)nx_diag_panelx;
+		nx_touch_rawy = (int)nx_diag_panely;
 	}
-	if (((unsigned)panel[2] << 8 | panel[3]) > 0) {
-		nx_touch_maxy = ((unsigned)panel[2] << 8 | panel[3]) - 1;
-	}
-	printf("NEX3 TOUCH: max coords %dx%d\n", nx_touch_maxx + 1, nx_touch_maxy + 1);
+	printf("NEX3 TOUCH: coords raw=%dx%d screen=%dx%d\n",
+	    nx_touch_rawx + 1, nx_touch_rawy + 1, nx_touch_maxx + 1, nx_touch_maxy + 1);
 
-	/* enable touch reporting: touch_functions = TOUCH|PALM|WET (0x61), sense on */
-	uint8_t tf[2] = {0x61, 0x00};
+	/* enable touch reporting: TOUCH only (mainline S6SY761_MASK_TOUCH = BIT(0)), sense on */
+	uint8_t tf[2] = {0x01, 0x00};
 	r30 = sec_write(0x30, tf, 2);
+	nx_diag_r30 = r30;
 	r10 = sec_write(0x10, NULL, 0);
+	nx_diag_r10 = r10;
 	printf("NEX3 TOUCH: set func rc=%d sense_on rc=%d; polling\n", r30, r10);
 
 	for (;;) {
 		nx_touch_poll();
 		if ((++polls % 500u) == 0) {
-			printf("NEX3 TOUCH: hb polls=%u coords=%u errs=%u irq=%d\n",
-			    polls, nx_touch_coords, nx_touch_errors, bb_level(NEX3_TP_IRQ));
+			printf("NEX3 TOUCH: hb polls=%u coords=%u errs=%u irq=%d lines=%d%d%d rail=%d/%d probe=%d/%d/%d/%d id52=%06x boot=%02x panel=%ux%u set=%d/%d last=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+			    polls, nx_touch_coords, nx_touch_errors, bb_level(NEX3_TP_IRQ),
+			    bb_level(NEX3_TP_SDA), bb_level(NEX3_TP_SCL), bb_level(NEX3_TP_RESET),
+			    nx_rail_core_rc, nx_rail_avdd_rc,
+			    nx_diag_r22, nx_diag_r52, nx_diag_r55, nx_diag_r23,
+			    nx_diag_id52, nx_diag_boot, nx_diag_panelx, nx_diag_panely,
+			    nx_diag_r30, nx_diag_r10,
+			    nx_touch_last[0], nx_touch_last[1], nx_touch_last[2], nx_touch_last[3],
+			    nx_touch_last[4], nx_touch_last[5], nx_touch_last[6], nx_touch_last[7]);
 		}
 		nx_wait_ms(NEX3_BOARD->touch_poll_ms);
 	}
@@ -589,6 +630,24 @@ nx_touch_init(void)
 	nx_scl = NEX3_BOARD->touch_scl;
 	nx_touch_maxx = NEX3_BOARD->touch_max_x;
 	nx_touch_maxy = NEX3_BOARD->touch_max_y;
+	/* Vote touch rails here, synchronously, before the GPU thread can race the
+	 * single RPMh TCS lock.  The old in-thread calls got EBUSY and left the
+	 * Y761 unpowered (SDA/SCL/IRQ clamped low, all-zero reads). */
+	for (int i = 0; i < 200; ++i) {
+		nx_rail_core_rc = sweet_rpmh_vreg_enable(NEX3_BOARD->touch_rail_core,
+		    NEX3_BOARD->touch_rail_core_mv);
+		if (nx_rail_core_rc != EBUSY) break;
+		delay(5000);
+	}
+	for (int i = 0; i < 200; ++i) {
+		nx_rail_avdd_rc = sweet_rpmh_vreg_enable(NEX3_BOARD->touch_rail_avdd,
+		    NEX3_BOARD->touch_rail_avdd_mv);
+		if (nx_rail_avdd_rc != EBUSY) break;
+		delay(5000);
+	}
+	printf("NEX3 TOUCH: rpmh rails core(%s)=%d avdd(%s)=%d\n",
+	    NEX3_BOARD->touch_rail_core, nx_rail_core_rc,
+	    NEX3_BOARD->touch_rail_avdd, nx_rail_avdd_rc);
 	if (!(PE_parse_boot_argn("nex3half", &nx_half_us, sizeof(nx_half_us)) &&
 	      nx_half_us > 0 && nx_half_us <= 100)) {
 		nx_half_us = NEX3_BOARD->touch_half_us;

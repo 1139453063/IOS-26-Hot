@@ -22,7 +22,7 @@
 
 		touch-half-us = <3>;
 		touch-reset-low-us = <5000>;
-		touch-boot-us = <100000>;
+		touch-boot-us = <140000>;
 		touch-settle-us = <2000>;
 		touch-ping-swap-us = <5000>;
 		touch-ping-retry-us = <10000>;
