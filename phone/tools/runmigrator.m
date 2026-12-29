@@ -1294,9 +1294,10 @@ static int lsfix_main(void)
 		BOOL sb = [ws applicationIsInstalled:@"com.apple.springboard"];
 		lslog("final total=%lu sb=%d\n", ls_count(ws), (int)sb);
 		if (sb) {
-			/* Force a fresh SpringBoard once the database has our record. */
-			int n = proc_action("SpringBoard", 1);
-			lslog("killed SpringBoard n=%d\n", n);
+			/* stage533: do not kill an already-running SpringBoard; stage529
+			 * showed it is already on screen and killing it caused logout. */
+			int sb_count = proc_action("SpringBoard", 0);
+			lslog("SpringBoard running=%d; skip kill to avoid logout\n", sb_count);
 		}
 		if (fast) {
 			lslog("fast: skip lsstore dump\n");
@@ -1729,9 +1730,10 @@ static int try_spawn_lsfix(int timeout_ms, int *out_status)
 	}
 	if (!done) {
 		kill(p, SIGKILL);
-		for (;;) {
-			pid_t w = waitpid(p, &st, 0);
+		for (int i = 0; i < 30; i++) {
+			pid_t w = waitpid(p, &st, WNOHANG);
 			if (w == p || (w < 0 && errno != EINTR)) break;
+			usleep(100000);
 		}
 		if (out_status) *out_status = -1;
 		return 1; /* timeout: likely blocked in defaultWorkspace on an unusable lsd */
