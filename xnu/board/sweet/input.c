@@ -21,7 +21,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
-#include "../sweet_spmi.h"
+#include "../../sweet_spmi.h"
 #include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
