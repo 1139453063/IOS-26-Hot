@@ -49,9 +49,11 @@ extern volatile uint32_t sweet_backlight_alpha;
 #define DD_SLOT_BYTES      (DD_SLOT_TABLES * 0x200000ull)
 #define DD_TABLES          (2u + DD_SLOTS * DD_SLOT_TABLES)
 #define DD_ATTR            ((1u << 10) | (3u << 8) | (1u << 6)) /* AF, SH=outer, AP=EL1 RW, MAIR0 attr0 */
-/* SDE SSPP BGRA8888 linear, same encoding as sde_hw_sspp_setup_format(). */
+/* SDE SSPP linear 8-bit RGB, B,G,R,A byte order in memory (ARGB8888 in
+ * sde_format_map == iOS 'BGRA' surfaces).  0x03020001 is the exact pattern
+ * UEFI leaves in the PE console VIG0 for the same format. */
 #define DD_SRC_FORMAT_BGRA 0x000237ffu
-#define DD_UNPACK_BGRA     0x01000203u
+#define DD_UNPACK_BGRA     0x03020001u
 #define DD_OP_FLIP_LR      (1u << 13)
 #define DD_OP_FLIP_UD      (1u << 14)
 #define DD_OP_BWC_EN       (1u << 0)
@@ -581,8 +583,8 @@ sweet_display_show(uint64_t key, uint32_t offset, uint32_t w, uint32_t h, uint32
 	dd_wr(vig, 0x14, (uint32_t)iova);          /* SRC0_ADDR */
 	dd_wr(vig, 0x24, pitch);                   /* YSTRIDE0 */
 	dd_wr(vig, 0x28, 0);                      /* YSTRIDE1: single linear plane */
-	dd_wr(vig, 0x30, DD_SRC_FORMAT_BGRA);     /* BGRA8888 linear */
-	dd_wr(vig, 0x34, DD_UNPACK_BGRA);
+	dd_wr(vig, 0x30, DD_SRC_FORMAT_BGRA);     /* linear 8-bit RGB (B,G,R,A in memory) */
+	dd_wr(vig, 0x34, dd.saved.unpack ? dd.saved.unpack : DD_UNPACK_BGRA);
 	dd_wr(vig, 0x38, (dd.saved.op_mode &
 	    ~(DD_OP_FLIP_LR | DD_OP_FLIP_UD | DD_OP_BWC_EN | DD_OP_PE_OVERRIDE)) |
 	    DD_OP_PE_OVERRIDE);
