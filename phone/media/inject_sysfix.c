@@ -902,6 +902,74 @@ static bool bb_cb_hooked;
 static bool bb_ringer_hooked;
 static bool bb_migrator_hooked;
 
+static bool
+bb26_migration_plist_success(void)
+{
+	static const char path[] =
+	    "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 65536) {
+		close(fd);
+		return false;
+	}
+	UInt8 *buf = malloc((size_t)st.st_size);
+	if (buf == NULL) {
+		close(fd);
+		return false;
+	}
+	ssize_t got = 0;
+	while (got < st.st_size) {
+		ssize_t r = read(fd, buf + got, (size_t)(st.st_size - got));
+		if (r <= 0) {
+			break;
+		}
+		got += r;
+	}
+	close(fd);
+	if (got != st.st_size) {
+		free(buf);
+		return false;
+	}
+	CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)got);
+	free(buf);
+	if (data == NULL) {
+		return false;
+	}
+	CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault,
+	    data, kCFPropertyListImmutable, NULL, NULL);
+	CFRelease(data);
+	bool ok = false;
+	if (pl != NULL && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef dict = (CFDictionaryRef)pl;
+		CFTypeRef res = CFDictionaryGetValue(dict, CFSTR("DMLastMigrationResults"));
+		if (res != NULL && CFGetTypeID(res) == CFDictionaryGetTypeID()) {
+			CFTypeRef succ = CFDictionaryGetValue((CFDictionaryRef)res,
+			    CFSTR("success"));
+			if (succ != NULL && CFGetTypeID(succ) == CFBooleanGetTypeID() &&
+			    CFBooleanGetValue((CFBooleanRef)succ)) {
+				ok = true;
+			}
+		}
+		CFTypeRef lsv = CFDictionaryGetValue(dict, CFSTR("LastSystemVersion"));
+		if (ok) {
+			char ver[32];
+			if (lsv == NULL || CFGetTypeID(lsv) != CFStringGetTypeID() ||
+			    !CFStringGetCString((CFStringRef)lsv, ver, sizeof(ver),
+			    kCFStringEncodingUTF8) || strcmp(ver, "24C101") != 0) {
+				ok = false;
+			}
+		}
+	}
+	if (pl != NULL) {
+		CFRelease(pl);
+	}
+	return ok;
+}
+
 static void
 bb26_migrator_worker(__unused void *arg)
 {
@@ -914,6 +982,15 @@ bb26_migrator_worker(__unused void *arg)
 
 	if (cls == NULL || orig_bb_migrator_migrate == NULL) {
 		say("hot: BKMigrator worker: missing class or original IMP\n");
+		return;
+	}
+	/* stage522: runmigrator publishes the success plist before var_store load
+	 * (and restores the same one from the archive).  Once DMLastMigrationResults
+	 * says success=YES for this build there is nothing to migrate, so do not
+	 * call DMPerformMigrationIfNeeded at all: it would still launch
+	 * datamigrator/migrationpluginwrapper and put up the 427s progress screen. */
+	if (bb26_migration_plist_success()) {
+		say("hot: BKMigrator worker: migration.plist success=1 (24C101) -> skipping original migrateIfNecessary\n");
 		return;
 	}
 	/* stage521: runmigrator restores /private/var (including

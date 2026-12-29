@@ -364,6 +364,23 @@ static void mkdir_p(const char *path, mode_t mode)
 	chmod(path, mode);
 }
 
+static BOOL write_plist_file(NSDictionary *d, NSString *path);
+
+static BOOL write_migration_success_plist(void)
+{
+	/* Exact iDroid markMigrated state.  Called both early (before cfprefsd and
+	 * datamigrator start) and again at stage110 after the prepfix dirs are
+	 * ensured. */
+	NSDictionary *mig = @{
+		@"DMLastMigrationResults": @{ @"buildVersion": @"24C101", @"success": @YES },
+		@"DMUserDataDisposition": @{ @"EraseIsRapidReturnToService": @NO,
+			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
+		@"LastSystemVersion": @"24C101"
+	};
+	return write_plist_file(mig,
+	    @"/private/var/mobile/Library/Preferences/com.apple.migration.plist");
+}
+
 static BOOL write_plist_file(NSDictionary *d, NSString *path)
 {
 	NSError *err = nil;
@@ -1641,6 +1658,18 @@ static int run_prepfix(void)
 	 * made it launch the 427s DataMigration progress screen every boot. */
 	mkdir_p("/private/var/local/bin", 0755);
 	mkdir_p("/private/var/mobile/Library/Caches", 0755);
+	mkdir_p("/private/var/mobile/Library/Preferences", 0755);
+	/* stage522: publish the "already migrated" plist BEFORE var_store load
+	 * finishes.  cfprefsd starts around 61s and com.apple.datamigrator around
+	 * 62.7s, while var_store load (started ~48.3s) only completes at ~123s;
+	 * without this early copy they see an empty ramfs and start DataMigration
+	 * (Apple logo + progress bar) on every boot.  var_store load overwrites
+	 * this path with the identical saved plist later. */
+	if (write_migration_success_plist()) {
+		stage(99, "early migration.plist success=true written before var_store load");
+	} else {
+		stage(99, "early migration.plist write FAILED");
+	}
 	write_var_store_bin();
 	/* selftest verified on stage498; do not run it on every boot (it writes slot0 raw) */
 	run_var_store("show", NULL, 15, 0, NULL);
@@ -1822,14 +1851,7 @@ static int run_prepfix(void)
 	stage(109, m);
 
 	/* com.apple.migration.plist: exact iDroid markMigrated state */
-	NSString *migPath = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist";
-	NSDictionary *mig = @{
-		@"DMLastMigrationResults": @{ @"buildVersion": @"24C101", @"success": @YES },
-		@"DMUserDataDisposition": @{ @"EraseIsRapidReturnToService": @NO,
-			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
-		@"LastSystemVersion": @"24C101"
-	};
-	stage(110, write_plist_file(mig, migPath) ? "migration.plist marked success=true" : "migration.plist write FAILED");
+	stage(110, write_migration_success_plist() ? "migration.plist marked success=true" : "migration.plist write FAILED");
 
 	/* ReplayKit H.264 fallback */
 	NSString *rkPath = @"/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist";
