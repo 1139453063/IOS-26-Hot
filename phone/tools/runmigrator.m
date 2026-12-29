@@ -1727,16 +1727,17 @@ static int run_fast_boot_after_restore(void)
 	 * registered its XPC service makes that call block forever.  Wait
 	 * until a new lsd pid is visible, then give it a few seconds to
 	 * finish bootstrap registration before spawning lsfix. */
-	usleep(500000);
-	int new_lsd_pid = 0, lsd_waited_ms = 0;
+	sleep(12);   /* > launchd's 10s respawn throttle; avoids touching dying lsd */
+	int new_lsd_pid = 0;
 	for (int i = 0; i < 60; i++) {
 		new_lsd_pid = proc_action("lsd", 0);
 		if (new_lsd_pid > 0) break;
 		usleep(500000);
-		lsd_waited_ms += 500;
 	}
-	stage(107, (new_lsd_pid > 0) ? "fastboot lsd respawned; waiting for XPC ready"
-	                              : "fastboot lsd respawn NOT seen after 30s");
+	char rlsd[128];
+	snprintf(rlsd, sizeof(rlsd), "fastboot lsd respawn pid=%d%s", new_lsd_pid,
+	         new_lsd_pid > 0 ? "" : " NOT seen after 42s");
+	stage(108, rlsd);
 	sleep(new_lsd_pid > 0 ? 4 : 2);
 
 	setenv("SWEET_LSFIX_FAST", "1", 1);
