@@ -31,6 +31,7 @@
 		touch-max-y = <2255>;
 
 		key-power-ppid = <0x008>;
+		key-gpio1-ppid = <0x0c0>;
 		key-gpio-ppid = <0x0c5>;
 		key-pon-reg = <0x810>;
 		key-gpio1-reg = <0xc010>;

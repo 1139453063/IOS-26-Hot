@@ -49,6 +49,7 @@ struct sweet_board {
 	uint32_t touch_max_y;
 
 	uint32_t key_power_ppid;
+	uint32_t key_gpio1_ppid;
 	uint32_t key_gpio_ppid;
 	uint32_t key_pon_reg;
 	uint32_t key_gpio1_reg;

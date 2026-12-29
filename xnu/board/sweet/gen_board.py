@@ -16,7 +16,8 @@ FIELDS = [
     ("touch_boot_us", "touch-boot-us", "int"), ("touch_settle_us", "touch-settle-us", "int"),
     ("touch_ping_swap_us", "touch-ping-swap-us", "int"), ("touch_ping_retry_us", "touch-ping-retry-us", "int"),
     ("touch_poll_ms", "touch-poll-ms", "int"), ("touch_max_x", "touch-max-x", "int"), ("touch_max_y", "touch-max-y", "int"),
-    ("key_power_ppid", "key-power-ppid", "int"), ("key_gpio_ppid", "key-gpio-ppid", "int"),
+    ("key_power_ppid", "key-power-ppid", "int"), ("key_gpio1_ppid", "key-gpio1-ppid", "int"),
+    ("key_gpio_ppid", "key-gpio-ppid", "int"),
     ("key_pon_reg", "key-pon-reg", "int"), ("key_gpio1_reg", "key-gpio1-reg", "int"),
     ("key_gpio6_reg", "key-gpio6-reg", "int"), ("key_poll_ms", "key-poll-ms", "int"),
 ]

@@ -144,31 +144,38 @@ nx_spmi_read(uint16_t apid, uint16_t addr, uint8_t *out)
 static void
 nx_keys_thread(void *arg, wait_result_t result)
 {
-	uint16_t apon = nx_find_apid(NEX3_BOARD->key_power_ppid), agpio = nx_find_apid(NEX3_BOARD->key_gpio_ppid);
+	uint16_t apon = nx_find_apid(NEX3_BOARD->key_power_ppid);
+	uint16_t agpio1 = nx_find_apid(NEX3_BOARD->key_gpio1_ppid);
+	uint16_t agpio6 = nx_find_apid(NEX3_BOARD->key_gpio_ppid);
 	int state[3] = {0, 0, 0};
 	unsigned errors = 0;
 	(void)arg;
 	(void)result;
 	uint8_t pon = 0, g1 = 0, g6 = 0;
+	/* SPMI observer addresses one peripheral by APID and only the low 8 bits
+	 * of the register offset; GPIO1 (PPID 0x0c0) and GPIO6 (PPID 0x0c5) are
+	 * different APIDs.  stage529 read both through agpio6, so g1 mirrored g6:
+	 * pressing vol-up emitted power+vol-up (screenshots!) and real power key
+	 * (GPIO1) was never seen. */
 	bool okp = nx_spmi_read(apon, NEX3_BOARD->key_pon_reg, &pon);
-	bool ok1 = nx_spmi_read(agpio, NEX3_BOARD->key_gpio1_reg, &g1);
-	bool ok6 = nx_spmi_read(agpio, NEX3_BOARD->key_gpio6_reg, &g6);
+	bool ok1 = nx_spmi_read(agpio1, NEX3_BOARD->key_gpio1_reg, &g1);
+	bool ok6 = nx_spmi_read(agpio6, NEX3_BOARD->key_gpio6_reg, &g6);
 	int vd = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u);
 	uint8_t g1m = 0, g1p = 0, g1e = 0, g6m = 0, g6p = 0, g6e = 0, g1v = 0, g6v = 0;
-	bool c1 = nx_spmi_read(agpio, 0xc040, &g1m) && nx_spmi_read(agpio, 0xc041, &g1v) &&
-	    nx_spmi_read(agpio, 0xc042, &g1p) && nx_spmi_read(agpio, 0xc046, &g1e);
-	bool c6 = nx_spmi_read(agpio, 0xc540, &g6m) && nx_spmi_read(agpio, 0xc541, &g6v) &&
-	    nx_spmi_read(agpio, 0xc542, &g6p) && nx_spmi_read(agpio, 0xc546, &g6e);
-	printf("NEX3 KEYS: pon-apid=%u gpio-apid=%u pon=%#x/%d g1=%#x/%d g6=%#x/%d tlmm96-down=%d\n",
-	    apon, agpio, pon, okp, g1, ok1, g6, ok6, vd);
+	bool c1 = nx_spmi_read(agpio1, 0xc040, &g1m) && nx_spmi_read(agpio1, 0xc041, &g1v) &&
+	    nx_spmi_read(agpio1, 0xc042, &g1p) && nx_spmi_read(agpio1, 0xc046, &g1e);
+	bool c6 = nx_spmi_read(agpio6, 0xc540, &g6m) && nx_spmi_read(agpio6, 0xc541, &g6v) &&
+	    nx_spmi_read(agpio6, 0xc542, &g6p) && nx_spmi_read(agpio6, 0xc546, &g6e);
+	printf("NEX3 KEYS: pon-apid=%u gpio1-apid=%u gpio6-apid=%u pon=%#x/%d g1=%#x/%d g6=%#x/%d tlmm96-down=%d\n",
+	    apon, agpio1, agpio6, pon, okp, g1, ok1, g6, ok6, vd);
 	printf("NEX3 KEYS: cfg g1 ok=%d mode=%02x vin=%02x pull=%02x en=%02x | g6 ok=%d mode=%02x vin=%02x pull=%02x en=%02x\n",
 	    c1, g1m, g1v, g1p, g1e, c6, g6m, g6v, g6p, g6e);
 	uint32_t kpolls = 0;
 	for (;;) {
 		int now[3];
 		okp = nx_spmi_read(apon, NEX3_BOARD->key_pon_reg, &pon);
-		ok1 = nx_spmi_read(agpio, NEX3_BOARD->key_gpio1_reg, &g1);
-		ok6 = nx_spmi_read(agpio, NEX3_BOARD->key_gpio6_reg, &g6);
+		ok1 = nx_spmi_read(agpio1, NEX3_BOARD->key_gpio1_reg, &g1);
+		ok6 = nx_spmi_read(agpio6, NEX3_BOARD->key_gpio6_reg, &g6);
 		now[0] = ok1 && !(g1 & 1u);   /* power: PM8150 GPIO1 active low */
 		now[1] = ok6 && !(g6 & 1u);   /* vol up: PM8150 GPIO6 active low */
 		now[2] = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u); /* TLMM96 active low */
