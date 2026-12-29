@@ -6,6 +6,9 @@ on:
     branches: [ios27-sysfix]
     paths:
       - "phone/media/inject_sysfix.c"
+      - "phone/media/inject_early.c"
+      - "phone/media/early_migration_blob.h"
+      - "phone/tools/var_store_blob.h"
       - ".github/workflows/sysfix.yml"
 
 permissions:
@@ -13,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -32,8 +35,26 @@ jobs:
           file phone/media/libhot_sysfix.dylib
           shasum -a 256 phone/media/libhot_sysfix.dylib
 
+      - name: Build libhot_early.dylib for iOS arm64
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+            -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib \
+            -install_name /private/var/local/lib/libhot_early.dylib \
+            -Wl,-dead_strip -o phone/media/libhot_early.dylib phone/media/inject_early.c
+          codesign -f -s - phone/media/libhot_early.dylib || true
+          ls -l phone/media/libhot_early.dylib
+          file phone/media/libhot_early.dylib
+          shasum -a 256 phone/media/libhot_early.dylib
+
       - uses: actions/upload-artifact@v4
         with:
           name: libhot_sysfix
           path: phone/media/libhot_sysfix.dylib
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libhot_early
+          path: phone/media/libhot_early.dylib
           if-no-files-found: error

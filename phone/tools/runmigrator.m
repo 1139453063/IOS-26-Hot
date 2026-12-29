@@ -1678,9 +1678,27 @@ static int run_prepfix(void)
 		stage(99, "early migration.plist write FAILED");
 	}
 	write_var_store_bin();
-	/* selftest verified on stage498; do not run it on every boot (it writes slot0 raw) */
-	run_var_store("show", NULL, 15, 0, NULL);
-	run_var_store("load", NULL, 1200, 0, NULL);
+	/* stage523: ios-hyper style.  libhot_early.dylib is injected into
+	 * launchd.darwin and performs `var_store load` synchronously before
+	 * launchd's main() starts.  Do not restore the same archive a second
+	 * time here; only fall back to the old in-job load if the pre-launch
+	 * restore failed to publish varstore-restored-by-init=1. */
+	int init_restored = 0;
+	{
+		int mf = open("/private/var/local/varstore-restored-by-init", O_RDONLY);
+		if (mf >= 0) {
+			char mc = 0;
+			if (read(mf, &mc, 1) == 1 && mc == '1') init_restored = 1;
+			close(mf);
+		}
+	}
+	if (init_restored) {
+		stage(98, "stage523: var_store already restored before launchd.darwin main; skipping duplicate load");
+	} else {
+		/* selftest verified on stage498; do not run it on every boot (it writes slot0 raw) */
+		run_var_store("show", NULL, 15, 0, NULL);
+		run_var_store("load", NULL, 1200, 0, NULL);
+	}
 	/* load() exits 0 both when it restored a slot and when no store
 	 * exists, so judge by what actually arrived in the ramfs. */
 	int vs_loaded = (existing_bundle_containers().count > 0) ? 1 : 0;

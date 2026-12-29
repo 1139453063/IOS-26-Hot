@@ -1,0 +1,266 @@
+/*
+ * libhot_early.dylib: ios-hyper-style synchronous /private/var restore.
+ *
+ * Injected by kern.exec_inject into /sbin/launchd.darwin (the real Apple
+ * launchd, exec'd by the APFS stage0 right after it mounts ramfs on
+ * /private/var and copies the baked /System/var-skel).  The constructor
+ * runs before launchd's main(), so:
+ *
+ *   1. the ios-hyper migration-done markers for this build (24C101) are
+ *      laid into the fresh ramfs (mobile, root, Preferences, DataMigration
+ *      and ByHost domains, plus Messages' kIMDPersistenceLastBuild);
+ *   2. the embedded var_store binary is written to /private/var/local/bin
+ *      and `var_store load` is run to completion synchronously;
+ *   3. the markers are ensured again after the archive is restored and the
+ *      varstore-restored marker is published for libhot_sysfix/runmigrator.
+ *
+ * Only launchd blocks here.  cfprefsd, com.apple.datamigrator, backboardd
+ * and SpringBoard are all started by launchd later, so they see a completed
+ * /private/var on the first try instead of an empty ramfs that triggers the
+ * migration progress bar on every boot.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../tools/var_store_blob.h"
+#include "early_migration_blob.h"
+
+extern char **environ;
+
+static int g_log_fd = -1;
+
+static void
+elog(const char *fmt, ...)
+{
+	char buf[512];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if (n > (int)sizeof(buf)) {
+		n = (int)sizeof(buf);
+	}
+	(void)write(2, buf, (size_t)n);
+	if (g_log_fd < 0) {
+		g_log_fd = open("/private/var/local/early-varstore.log",
+		    O_WRONLY | O_CREAT | O_APPEND, 0644);
+	}
+	if (g_log_fd >= 0) {
+		(void)write(g_log_fd, buf, (size_t)n);
+	}
+}
+
+static int
+mkdir_p_owner(const char *path, mode_t mode, uid_t uid, gid_t gid)
+{
+	char tmp[512];
+	size_t len = strlen(path);
+	if (len == 0 || len >= sizeof(tmp)) {
+		return -1;
+	}
+	memcpy(tmp, path, len + 1);
+	for (size_t i = 1; i < len; i++) {
+		if (tmp[i] != '/') {
+			continue;
+		}
+		tmp[i] = 0;
+		if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+			return -1;
+		}
+		tmp[i] = '/';
+	}
+	if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+		return -1;
+	}
+	(void)chmod(tmp, mode);
+	(void)chown(tmp, uid, gid);
+	return 0;
+}
+
+static int
+write_whole_file(const char *path, const unsigned char *data, size_t len,
+    mode_t mode, uid_t uid, gid_t gid)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+	if (fd < 0) {
+		return -1;
+	}
+	size_t off = 0;
+	int ok = 0;
+	while (off < len) {
+		ssize_t n = write(fd, data + off, len - off);
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			break;
+		}
+		off += (size_t)n;
+	}
+	if (off == len) {
+		ok = 0;
+	} else {
+		ok = -1;
+	}
+	(void)close(fd);
+	if (ok == 0) {
+		(void)chmod(path, mode);
+		(void)chown(path, uid, gid);
+	}
+	return ok;
+}
+
+static int
+write_text_file(const char *path, const char *s, mode_t mode, uid_t uid, gid_t gid)
+{
+	return write_whole_file(path, (const unsigned char *)s, strlen(s), mode, uid, gid);
+}
+
+static void
+write_early_markers(void)
+{
+	const uid_t mob = 501;
+
+	(void)mkdir_p_owner("/private/var/mobile/Library", 0755, mob, mob);
+	(void)mkdir_p_owner("/private/var/mobile/Library/Preferences", 0755, mob, mob);
+	(void)mkdir_p_owner("/private/var/mobile/Library/Preferences/ByHost", 0755, mob, mob);
+	(void)mkdir_p_owner("/private/var/root/Library", 0755, 0, 0);
+	(void)mkdir_p_owner("/private/var/root/Library/Preferences", 0755, 0, 0);
+	(void)mkdir_p_owner("/private/var/root/Library/Preferences/ByHost", 0755, 0, 0);
+	(void)mkdir_p_owner("/private/var/local", 0777, 0, 0);
+	(void)mkdir_p_owner("/private/var/local/bin", 0755, 0, 0);
+
+	/* mobile preferences + ByHost (the empty host id Darwin 26/27 asks for) */
+	const char *mob_mig[] = {
+		"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist",
+		"/private/var/mobile/Library/Preferences/ByHost/com.apple.migration..plist",
+		"/private/var/mobile/Library/Preferences/ByHost/com.apple.migration.plist",
+		"/private/var/mobile/Library/Preferences/ByHost/com.apple.DataMigration..plist",
+		"/private/var/mobile/Library/Preferences/ByHost/com.apple.DataMigration.plist",
+	};
+	for (size_t i = 0; i < sizeof(mob_mig) / sizeof(mob_mig[0]); i++) {
+		(void)write_whole_file(mob_mig[i], early_migration_plist,
+		    early_migration_plist_len, 0644, mob, mob);
+	}
+	const char *mob_imd[] = {
+		"/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist",
+		"/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist",
+		"/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore.plist",
+	};
+	for (size_t i = 0; i < sizeof(mob_imd) / sizeof(mob_imd[0]); i++) {
+		(void)write_whole_file(mob_imd[i], early_imdsms_plist,
+		    early_imdsms_plist_len, 0644, mob, mob);
+	}
+
+	/* root preferences + ByHost */
+	const char *root_mig[] = {
+		"/private/var/root/Library/Preferences/com.apple.migration.plist",
+		"/private/var/root/Library/Preferences/com.apple.DataMigration.plist",
+		"/private/var/root/Library/Preferences/ByHost/com.apple.migration..plist",
+		"/private/var/root/Library/Preferences/ByHost/com.apple.migration.plist",
+		"/private/var/root/Library/Preferences/ByHost/com.apple.DataMigration..plist",
+		"/private/var/root/Library/Preferences/ByHost/com.apple.DataMigration.plist",
+	};
+	for (size_t i = 0; i < sizeof(root_mig) / sizeof(root_mig[0]); i++) {
+		(void)write_whole_file(root_mig[i], early_migration_plist,
+		    early_migration_plist_len, 0644, 0, 0);
+	}
+}
+
+static int
+run_var_store_load(void)
+{
+	const char *path = "/private/var/local/bin/var_store";
+	char argv0[] = "var_store";
+	char argv1[] = "load";
+	char *argv[] = { argv0, argv1, NULL };
+	int status = 0;
+	pid_t pid;
+
+	pid = fork();
+	if (pid < 0) {
+		elog("sweet-early: fork var_store failed errno=%d\n", errno);
+		return -1;
+	}
+	if (pid == 0) {
+		execve(path, argv, environ);
+		_exit(127);
+	}
+	for (int i = 0; i < 2400; i++) {
+		pid_t w = waitpid(pid, &status, WNOHANG);
+		if (w == pid) {
+			int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+			elog("sweet-early: var_store load finished pid=%d ok=%d status=0x%x\n",
+			    (int)pid, ok, status);
+			return ok ? 0 : -1;
+		}
+		if (w < 0 && errno != EINTR) {
+			elog("sweet-early: waitpid var_store failed errno=%d\n", errno);
+			return -1;
+		}
+		usleep(100000);
+	}
+	elog("sweet-early: var_store load TIMEOUT 240s, killing pid=%d\n", (int)pid);
+	(void)kill(pid, SIGKILL);
+	(void)waitpid(pid, &status, 0);
+	return -1;
+}
+
+__attribute__((constructor))
+static void
+hot_early_init(void)
+{
+	static bool done;
+	const char *name = getprogname();
+
+	if (done) {
+		return;
+	}
+	if (name == NULL || strcmp(name, "launchd.darwin") != 0) {
+		return;
+	}
+	done = true;
+
+	elog("sweet-early: launchd.darwin constructor pid=%d prog=%s -> ios-hyper style var_store restore\n",
+	    (int)getpid(), name);
+
+	/* First lay the migration-done markers into the fresh ramfs (same data
+	 * ios-hyper bakes into its Data skeleton). */
+	write_early_markers();
+
+	if (write_whole_file("/private/var/local/bin/var_store", var_store_blob,
+	    var_store_blob_len, 0755, 0, 0) != 0) {
+		elog("sweet-early: writing var_store binary FAILED errno=%d\n", errno);
+	} else {
+		elog("sweet-early: wrote var_store (%u bytes), loading /private/var...\n",
+		    var_store_blob_len);
+		if (run_var_store_load() == 0) {
+			(void)write_text_file("/private/var/local/varstore-restored-by-init",
+			    "1\n", 0644, 0, 0);
+		} else {
+			(void)write_text_file("/private/var/local/varstore-restored-by-init",
+			    "0\n", 0644, 0, 0);
+		}
+	}
+	/* Ensure the markers are final even if the store carried an older copy. */
+	write_early_markers();
+	(void)write_text_file("/private/var/local/varstore-restored", "1\n", 0644, 0, 0);
+	elog("sweet-early: done; handing launchd.darwin a complete /private/var\n");
+}
