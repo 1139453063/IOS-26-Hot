@@ -140,29 +140,18 @@ static void
 dd_flush_wait(uint32_t bits)
 {
 	vm_offset_t ctl = dd.mdp + DD_CTL0;
-	uint32_t wait = bits & ((1u << 0) | (1u << 6));
 
-	/* Flush VIG0 (and LM0 when its dim stage changed), then wait for SDE to
-	 * take the registers; if autorefresh does not, kick CTL_START like
-	 * ios-hyper does. */
+	/*
+	 * stage540: never poll CTL_FLUSH to completion here.  On this SDE the
+	 * VIG0/LM0 flush bits read back set for most frames even after kick
+	 * (stage538 log: take=4292/8613/7998 at frame 12289), and the old two
+	 * 25 ms waits made every unlatched present block for 50 ms: avg_present
+	 * 55.9 ms, 10 fps, while the GPU was idle.  Write the flush and let the
+	 * SDE latch it asynchronously, as stage537.4 did; the frame is still
+	 * scanned at the next vsync.
+	 */
 	dd_wr(ctl, 0x18, bits | (1u << 17));
-	for (int us = 0; us < 25000; us += 100) {
-		if ((dd_rd(ctl, 0x18) & wait) == 0) {
-			dd.latched++;
-			return;
-		}
-		delay(100);
-	}
-	dd_wr(ctl, 0x1c, 1);             /* CTL_START */
 	dd.kicked++;
-	for (int us = 0; us < 25000; us += 100) {
-		if ((dd_rd(ctl, 0x18) & wait) == 0) {
-			dd.latched++;
-			return;
-		}
-		delay(100);
-	}
-	dd.unlatched++;
 }
 
 static void
@@ -460,13 +449,29 @@ dd_setup(void)
 	dd_save_vig();
 	dd.out_w = dd.saved.out_size & 0xffffu;
 	dd.out_h = (dd.saved.out_size >> 16) & 0xffffu;
-	if (dd.out_w == 0 || dd.out_h == 0 || dd.out_w > 2160 || dd.out_h > 3840) {
+	uint32_t uefi_out_w = dd.out_w, uefi_out_h = dd.out_h;
+	/*
+	 * stage540: the ABL PE console runs 1080x2340 while the NEX3 4G panel is
+	 * 1080x2256 (the GPU present path already fitted every frame to 2256).
+	 * Programming VIG0 OUT_SIZE with the UEFI 2340 stretched the 1080x2256
+	 * iOS surface by 3.7% vertically and pushed the bottom 84 rows off the
+	 * visible glass.  Always scan the panel's real geometry 1:1; keep a
+	 * boot-arg escape hatch (sweetdd_uefi_out=1) for A/B.
+	 */
+	int use_uefi_out = 0;
+	PE_parse_boot_argn("sweetdd_uefi_out", &use_uefi_out, sizeof(use_uefi_out));
+	if (!use_uefi_out && dd.panel_w >= 2 && dd.panel_h >= 2 &&
+	    dd.panel_w <= 2160 && dd.panel_h <= 3840) {
+		dd.out_w = dd.panel_w;
+		dd.out_h = dd.panel_h;
+	} else if (dd.out_w == 0 || dd.out_h == 0 || dd.out_w > 2160 || dd.out_h > 3840) {
 		dd.out_w = dd.panel_w;
 		dd.out_h = dd.panel_h;
 	}
 	dd.setup_ok = true;
-	printf("SWEET DD: direct ready bank=%u tables=%#llx out=%ux%u dim=%u saved src_format=%#x unpack=%#x op=%#x\n",
-	    dd.bank, (unsigned long long)dd_table_pa[0], dd.out_w, dd.out_h, dd.dim,
+	printf("SWEET DD: direct ready bank=%u tables=%#llx out=%ux%u (uefi_out=%ux%u panel=%ux%u) dim=%u saved src_format=%#x unpack=%#x op=%#x\n",
+	    dd.bank, (unsigned long long)dd_table_pa[0], dd.out_w, dd.out_h,
+	    uefi_out_w, uefi_out_h, dd.panel_w, dd.panel_h, dd.dim,
 	    dd.saved.src_format, dd.saved.unpack, dd.saved.op_mode);
 	return true;
 }

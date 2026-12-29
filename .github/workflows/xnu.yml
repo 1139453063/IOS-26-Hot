@@ -23,6 +23,7 @@ on:
     paths:
       - "xnu/patches-26/**"
       - "xnu/patches/**"
+      - "xnu/board/**"
       - ".github/workflows/xnu.yml"
 
 concurrency:
