@@ -1,0 +1,118 @@
+name: build-fast539
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/**']
+    paths:
+      - "phone/tools/var_store_sweet.c"
+      - "phone/tools/libmini/**"
+      - "phone/media/inject_early.c"
+      - "phone/tools/runmigrator.m"
+      - "shim/loader.c"
+      - "shim/shim.c"
+      - ".github/workflows/build-fast539.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  userland:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static var_store (libmini) and regenerate var_store_blob.h
+        run: |
+          set -e
+          mkdir -p phone/tools/out539
+          CC="xcrun clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+          $CC -Iphone/tools/libmini -c phone/tools/libmini/mini.c -o phone/tools/out539/mini.o
+          $CC -c phone/tools/libmini/start.S -o phone/tools/out539/start.o
+          $CC -Iphone/tools/libmini -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o phone/tools/out539/var_store phone/tools/var_store_sweet.c \
+            phone/tools/out539/mini.o phone/tools/out539/start.o
+          codesign -f -s - phone/tools/out539/var_store || true
+          ls -l phone/tools/out539/var_store
+          file phone/tools/out539/var_store
+          python3 - <<'PY'
+          from pathlib import Path
+          b = Path('phone/tools/out539/var_store').read_bytes()
+          out = ['/* auto-generated stage539: single-pass var_store load + path census */',
+                 '#ifndef VAR_STORE_BLOB_H', '#define VAR_STORE_BLOB_H',
+                 'static const unsigned char var_store_blob[] = {']
+          for i in range(0, len(b), 16):
+              out.append(','.join(str(x) for x in b[i:i+16]) + ',')
+          out += ['};', f'static const unsigned int var_store_blob_len = {len(b)}u;', '#endif', '']
+          Path('phone/tools/var_store_blob.h').write_text('\n'.join(out))
+          print('blob bytes', len(b))
+          PY
+      - name: Build libhot_early.dylib
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+            -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib \
+            -install_name /private/var/local/lib/libhot_early.dylib \
+            -Wl,-dead_strip -o phone/tools/out539/libhot_early.dylib phone/media/inject_early.c
+          codesign -f -s - phone/tools/out539/libhot_early.dylib || true
+          ls -l phone/tools/out539/libhot_early.dylib
+          shasum -a 256 phone/tools/out539/libhot_early.dylib
+      - name: Build runmigrator
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+            -O2 -Wall -fobjc-arc -framework Foundation \
+            -Iphone/tools -o phone/tools/out539/runmigrator phone/tools/runmigrator.m
+          codesign -f -s - --entitlements phone/tools/runmigrator-ents.plist phone/tools/out539/runmigrator
+          ls -l phone/tools/out539/runmigrator
+          shasum -a 256 phone/tools/out539/runmigrator
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fast539-userland
+          path: |
+            phone/tools/out539/var_store
+            phone/tools/out539/libhot_early.dylib
+            phone/tools/out539/runmigrator
+            phone/tools/var_store_blob.h
+          if-no-files-found: error
+
+  shim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build shim flat Image (sampled payload fingerprint)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          LLVM_BIN=$(ls -d /usr/lib/llvm-*/bin | head -1)
+          OBJCOPY="$LLVM_BIN/llvm-objcopy"
+          NM="$LLVM_BIN/llvm-nm"
+          READELF="$LLVM_BIN/llvm-readelf"
+          CC="clang --target=aarch64-none-elf"
+          CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra"
+          SRCS="start.S shim.c console.c log.c util.c mmu.c fdt.c loader.c ufs.c spmi.c sde.c showlog.c diag.c disptest.c gpuprobe.c gpufw.S smmuprobe.c ramlog.c"
+          mkdir -p shim/out539
+          objs=
+          for f in $SRCS; do
+            $CC $CFLAGS -c "shim/$f" -o "shim/out539/${f%.*}.o"
+            objs="$objs shim/out539/${f%.*}.o"
+          done
+          abs=$($READELF -r $(echo "$objs" | sed 's| shim/out539/start.o||') | grep -c R_AARCH64_ABS64 || true)
+          echo "abs64=$abs"
+          [ "$abs" = 0 ]
+          $LLVM_BIN/ld.lld -static -nostdlib -T shim/shim.ld --build-id=none -N $objs -o shim/out539/shim.elf
+          $OBJCOPY -O binary shim/out539/shim.elf shim/out539/Image
+          size=$($NM shim/out539/shim.elf | awk '$3=="_end"{print $1}')
+          echo "end=$size"
+          truncate -s $((16#$size)) shim/out539/Image
+          ls -l shim/out539/Image
+          shasum -a 256 shim/out539/Image
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fast539-shim
+          path: shim/out539/Image
+          if-no-files-found: error

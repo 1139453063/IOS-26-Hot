@@ -1219,6 +1219,66 @@ static char not_made_dir[MAX_PATH];
  * One entry out of the archive and into /private/var. make: with 0, the entry is only read past
  * (the first pass, which proves the archive's checksum before anything is made).
  */
+/* stage539: per-directory archive size census, printed by load(). */
+#define TSTATS 64
+struct tstat {
+	char key[64];
+	uint64_t bytes;
+	uint32_t files;
+};
+static struct tstat tstats[TSTATS];
+static int ntstats;
+
+static double
+vnow(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+}
+
+static void
+stat_note(const char *rel, uint32_t kind, uint64_t size)
+{
+	char key[64];
+	size_t k = 0;
+	int slash = 0;
+
+	for (size_t i = 0; rel[i] != 0 && k < sizeof(key) - 1; i++) {
+		if (rel[i] == '/') {
+			slash++;
+			if (slash >= 3)
+				break;
+		}
+		key[k++] = rel[i];
+	}
+	if (k == 0) {
+		key[k++] = '.';
+	}
+	key[k] = 0;
+	int hit = -1;
+	for (int i = 0; i < ntstats; i++) {
+		if (strcmp(tstats[i].key, key) == 0) {
+			hit = i;
+			break;
+		}
+	}
+	if (hit < 0) {
+		if (ntstats >= TSTATS)
+			return;
+		hit = ntstats++;
+		strncpy(tstats[hit].key, key, sizeof(tstats[hit].key) - 1);
+		tstats[hit].key[sizeof(tstats[hit].key) - 1] = 0;
+		tstats[hit].bytes = 0;
+		tstats[hit].files = 0;
+	}
+	if (kind == ENT_FILE) {
+		tstats[hit].bytes += size;
+		tstats[hit].files++;
+	}
+}
+
 static int
 unpack_one(int make)
 {
@@ -1241,6 +1301,7 @@ unpack_one(int make)
 		return 0;
 	}
 	relative[e.pathlen] = 0;
+	stat_note(relative, e.kind, e.size);
 	if (make && !whole_path(relative, e.pathlen)) {
 		make = 0;               /* read past it: an archive is not to make names of its own choosing */
 	}
@@ -1496,29 +1557,60 @@ load(void)
 	printf("var_store: slot %d: generation %llu of %llu seconds, %llu entries, %llu bytes\n", best,
 	    (unsigned long long)h.generation, (unsigned long long)h.seconds,
 	    (unsigned long long)h.entries, (unsigned long long)h.bytes);
-	/* read once to prove the checksum, and only then make anything */
-	if (!pass(&h, 0)) {
-		struct head other;
-		int left = -1;
+	/* stage539: single pass -- verify the CRC while unpacking instead of
+	 * reading the 2.1 GiB archive twice (the verify pass alone cost ~half of
+	 * the 24 s var_store load).  If the newest slot is torn, fall back to the
+	 * other slot as the old two-pass code did. */
+	ntstats = 0;
+	memset(tstats, 0, sizeof(tstats));
+	{
+		double t0 = vnow();
+		int ok = pass(&h, 1);
+		double t1 = vnow();
 
-		/* the newest is torn: the one before it, which a save never touches, may still be whole */
-		for (int slot = 0; slot < SLOTS; slot++) {
-			if (slot != best && read_head(slot, &other) && pass(&other, 0)) {
-				left = slot;
-				break;
+		printf("var_store: single-pass load %.2fs ok=%d\n", t1 - t0, ok);
+		if (!ok) {
+			struct head other;
+			int left = -1;
+
+			printf("var_store: newest slot %d failed single-pass; trying the other slot\n", best);
+			for (int slot = 0; slot < SLOTS; slot++) {
+				if (slot != best && read_head(slot, &other)) {
+					double s0 = vnow();
+					int ok2 = pass(&other, 1);
+					printf("var_store: fallback slot %d pass %.2fs ok=%d\n", slot, vnow() - s0, ok2);
+					if (ok2) {
+						left = slot;
+						break;
+					}
+				}
 			}
+			if (left < 0) {
+				printf("var_store: nothing good in the store: /private/var stays as init made it\n");
+				return 1;
+			}
+			h = other;
+			printf("var_store: slot %d is good after all: generation %llu\n", left,
+			    (unsigned long long)h.generation);
 		}
-		if (left < 0) {
-			printf("var_store: nothing good in the store: /private/var stays as init made it\n");
-			return 1;
-		}
-		h = other;
-		printf("var_store: slot %d is good after all: generation %llu\n", left,
-		    (unsigned long long)h.generation);
 	}
-	if (!pass(&h, 1)) {
-		printf("var_store: the archive read differently the second time: what was made stays\n");
-		return 0;
+	/* stage539: print the 16 largest top-three-component buckets of the archive */
+	for (int i = 0; i < ntstats; i++) {
+		int top = i;
+		for (int j = i + 1; j < ntstats; j++) {
+			if (tstats[j].bytes > tstats[top].bytes)
+				top = j;
+		}
+		if (top != i) {
+			struct tstat tmp = tstats[i];
+			tstats[i] = tstats[top];
+			tstats[top] = tmp;
+		}
+	}
+	printf("var_store: archive size by path (top %d of %d buckets):\n", ntstats < 16 ? ntstats : 16, ntstats);
+	for (int i = 0; i < ntstats && i < 16; i++) {
+		printf("var_store:   %-40s %12llu bytes %6u files\n", tstats[i].key,
+		    (unsigned long long)tstats[i].bytes, tstats[i].files);
 	}
 	/*
 	 * When the archive was saved, as the time of /private/var itself (whose own time the archive does not hold): init

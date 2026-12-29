@@ -170,12 +170,22 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 
 	/* Fingerprint the payload we are about to run, and echo the boot-args it
 	 * carries: this is the only way to tell from the next boot's screen
-	 * whether the boot image we flashed is the one that actually booted. */
+	 * whether the boot image we flashed is the one that actually booted.
+	 * stage539: fingerprint a 64 KiB head + 64 KiB tail sample instead of
+	 * CRC32-ing every byte of the ~58 MB payload with the MMU and caches off
+	 * (that byte loop was ~39 s of pre-Darwin boot time). */
 	{
 		const unsigned char *q = (const unsigned char *)rd_start;
 		uint64_t n = rd_end - rd_start;
+		uint64_t head = n < 65536 ? n : 65536;
+		uint64_t tail_start = n > 65536 ? n - 65536 : head;
 		uint32_t crc = 0xffffffffu;
-		for (uint64_t i = 0; i < n; i++) {
+		for (uint64_t i = 0; i < head; i++) {
+			crc ^= q[i];
+			for (int b = 0; b < 8; b++)
+				crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1)));
+		}
+		for (uint64_t i = tail_start; i < n; i++) {
 			crc ^= q[i];
 			for (int b = 0; b < 8; b++)
 				crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1)));

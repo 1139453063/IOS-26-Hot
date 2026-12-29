@@ -276,6 +276,14 @@ run_var_store_load(void)
 		return -1;
 	}
 	if (pid == 0) {
+		/* stage539: let var_store's own load timings and path census land in
+		 * early-varstore.log (its stdout/stderr used to go nowhere). */
+		int lf = open("/private/var/local/early-varstore.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (lf >= 0) {
+			dup2(lf, 1);
+			dup2(lf, 2);
+			if (lf > 2) close(lf);
+		}
 		/* Do NOT inherit launchd.darwin's DYLD_INSERT_LIBRARIES (which
 		 * names this dylib): var_store is dynamically linked and dyld
 		 * would load us again, recursing into another var_store load. */

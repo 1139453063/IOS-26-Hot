@@ -251,6 +251,14 @@ static void stage(int n, const char *s)
 		if (len > 0) write(fd, buf, (size_t)len);
 		close(fd);
 	}
+	/* stage539: keep the whole boot timeline, not just the latest line. */
+	int lfd = open("/private/var/mobile/r.stage.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
+	if (lfd >= 0) {
+		char buf[224];
+		int len = snprintf(buf, sizeof(buf), "%d [t=%.2f] %s\n", n, t, s ? s : "");
+		if (len > 0) write(lfd, buf, (size_t)len);
+		close(lfd);
+	}
 	fprintf(stderr, "runmigrator stage %d: [t=%.2f] %s\n", n, t, s ? s : "");
 	fflush(stderr);
 }
@@ -1800,7 +1808,9 @@ static int run_fast_boot_after_restore(void)
 		lsd_keys(ks);
 		lsd_dump(@"fast-pre");
 	}
+	stage(92, "fast: lsd_dump done, before adopt_ls_csstore");
 	adopt_ls_csstore(nil);
+	stage(93, "fast: adopt_ls_csstore done, before kill lsd");
 
 	/* stage533: the lsd inherited from early boot (started before var_store
 	 * restored /private/var) never answers defaultWorkspace (stage532 try-1
@@ -1811,6 +1821,7 @@ static int run_fast_boot_after_restore(void)
 	int ls_rc = -1;
 	int kl = proc_action("lsd", 1);
 	stage(107, "stage533 fast: kill pre-restore lsd, respawn fresh (SpringBoard waits for lsfix)");
+	stage(1071, "fast: kill call returned");
 	int gone_ms = 0;
 	while (proc_action("lsd", 0) > 0 && gone_ms < 30000) {
 		usleep(200000);
@@ -1879,6 +1890,7 @@ static int run_prepfix(void)
 			close(mf);
 		}
 	}
+	stage(127, "prepfix: before init_restored branch");
 	if (init_restored) {
 		stage(98, "stage523: var_store already restored before launchd.darwin main; skipping duplicate load");
 	} else {
@@ -1886,6 +1898,7 @@ static int run_prepfix(void)
 		run_var_store("show", NULL, 15, 0, NULL);
 		run_var_store("load", NULL, 1200, 0, NULL);
 	}
+	stage(128, "prepfix: after var_store branch, before existing_bundle_containers");
 	/* load() exits 0 both when it restored a slot and when no store
 	 * exists, so judge by what actually arrived in the ramfs. */
 	int vs_loaded = (existing_bundle_containers().count > 0) ? 1 : 0;
@@ -1897,6 +1910,7 @@ static int run_prepfix(void)
 	stage(129, sm);
 
 	ensure_staged_dir_real();
+	stage(126, "prepfix: ensure_staged_dir_real done, before fast-boot branch");
 	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix3.done";
 	if (init_restored && vs_loaded && access(done, F_OK) == 0) {
 		return run_fast_boot_after_restore();

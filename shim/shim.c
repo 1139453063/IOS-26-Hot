@@ -228,6 +228,40 @@ static void log_pmic(void)
 	log_printf("\n");
 }
 
+/* PM8150 PON's own watchdog (the SPMI-side one, mainline pm8916-wdt block):
+ * 0x854 S1 timer (s), 0x855 S2 timer (s), 0x856 S2 ctl (reset type),
+ * 0x857 S2 ctl2 (bit7 = running), 0x858 pet (bit0). */
+static void log_pmic_wd(void)
+{
+	log_printf("ponwd:");
+	for (uint16_t r = 0x850; r <= 0x85f; r++) {
+		uint8_t v = 0;
+		int rc = spmi_read(0, r, &v);
+		log_printf(" %x=%x%s", r, v, rc ? "!" : "");
+	}
+	log_printf("\n");
+}
+
+static void pmic_wd_off(void)
+{
+	uint8_t ctl2 = 0, ctl2b = 0, pet = 0, petb = 0;
+	int rc = spmi_read(0, 0x857, &ctl2);
+	if (rc) {
+		log_printf("ponwd: s2_ctl2 read rc %d\n", rc);
+		return;
+	}
+	if (!(ctl2 & 0x80)) {
+		log_printf("ponwd: s2_ctl2 %x not running\n", ctl2);
+		return;
+	}
+	rc = spmi_write(0, 0x857, ctl2 & ~0x80);
+	spmi_read(0, 0x857, &ctl2b);
+	spmi_read(0, 0x858, &pet);
+	spmi_write(0, 0x858, pet | 1);
+	spmi_read(0, 0x858, &petb);
+	log_printf("ponwd: s2_ctl2 %x -> %x (rc %d); pet %x -> %x\n", ctl2, ctl2b, rc, pet, petb);
+}
+
 static void log_gic(void)
 {
 	log_printf("gic: ctlr %x typer %x iidr %x\n", rd32(GICD_BASE), rd32(GICD_BASE + 4),
@@ -382,6 +416,8 @@ void shim_main(uintptr_t dtb)
 	int spmi_ok = !spmi_init();
 	if (spmi_ok) {
 		log_pmic();
+		log_pmic_wd();
+		pmic_wd_off();
 		set_reboot_bootloader();
 #if !defined(SHIM_READONLY) && !defined(SHIM_WARM_RESET)
 		hold_ps_hold();
