@@ -17,3 +17,4 @@ int ufs_scratch_read(uint32_t idx, uint32_t count, void *buf);
 int ufs_scratch_write(uint32_t idx, uint32_t count, const void *buf);
 int ufs_rescue_write(uint32_t idx, uint32_t count, const void *buf);
 int ufs_rescue_read(uint32_t idx, uint32_t count, void *buf);
+int ufs_xnu_ring_write(uint32_t ring_blk, uint32_t count, const void *buf);

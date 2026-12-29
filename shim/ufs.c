@@ -302,3 +302,19 @@ static int write_lba(uint64_t lba, uint32_t count, const void *buf)
 	rc = scsi(sync, sizeof(sync), 0, 0, 0);
 	return rc ? -(int)rc : 0;
 }
+
+/* Write ring blocks of the XNU persistent console log (header is block -1). */
+int ufs_xnu_ring_write(uint32_t ring_blk, uint32_t count, const void *buf)
+{
+#ifdef SHIM_READONLY
+	(void)ring_blk; (void)count; (void)buf;
+	return 0;
+#else
+	if (!ready || count == 0 || count > XFER_BLOCKS)
+		return -1;
+	uint64_t lba = scratch_first + UFS_SCRATCH_BLOCKS + 1 + ring_blk;
+	if (lba < part_first || lba + count > part_first + part_blocks)
+		return -1;
+	return write_lba(lba, count, buf);
+#endif
+}

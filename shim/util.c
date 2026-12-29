@@ -50,7 +50,7 @@ uint64_t smc_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
 	register uint64_t x1 __asm__("x1") = a1;
 	register uint64_t x2 __asm__("x2") = a2;
 	register uint64_t x3 __asm__("x3") = a3;
-	__asm__ volatile("smc #0"
+	__asm__ volatile(".arch armv8-a\n\tsmc #0"
 			 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
 			 :
 			 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
@@ -68,7 +68,7 @@ uint64_t smc_call5(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
 	register uint64_t x3 __asm__("x3") = a3;
 	register uint64_t x4 __asm__("x4") = a4;
 	register uint64_t x5 __asm__("x5") = a5;
-	__asm__ volatile("smc #0"
+	__asm__ volatile(".arch armv8-a\n\tsmc #0"
 			 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5)
 			 :
 			 : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",

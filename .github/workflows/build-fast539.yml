@@ -2,16 +2,6 @@ name: build-fast539
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['ci/**']
-    paths:
-      - "phone/tools/var_store_sweet.c"
-      - "phone/tools/libmini/**"
-      - "phone/media/inject_early.c"
-      - "phone/tools/runmigrator.m"
-      - "shim/loader.c"
-      - "shim/shim.c"
-      - ".github/workflows/build-fast539.yml"
 
 permissions:
   contents: read

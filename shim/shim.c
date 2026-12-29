@@ -404,6 +404,71 @@ static void readonly_viewer(int spmi_ok)
 }
 #endif
 
+
+/*
+ * Boot-time panic extractor: ramlog_rescue() has just copied the previous
+ * kernel's uncached console mirror into the UFS rescue area.  Copy its last
+ * 15 KiB into XNU persistent-log ring blocks 0..3, starting at ring offset
+ * 1024, so the next XNU boot with boot-args "sweetlograw=1 sweetlogdump=15"
+ * prints it back through SWEETLOGDUMP and the normal USB/RNDIS klog path.
+ */
+static uint8_t extract_src[16 * 4096] __attribute__((aligned(4096)));
+static uint8_t extract_out[4 * 4096] __attribute__((aligned(4096)));
+
+static uint64_t xle64(const uint8_t *p)
+{
+	uint64_t v = 0;
+	for (int i = 7; i >= 0; i--)
+		v = (v << 8) | p[i];
+	return v;
+}
+
+static uint32_t xle32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void panic_extract_to_ring(void)
+{
+	if (!ufs_ok)
+		return;
+	if (ufs_rescue_read(0, 1, extract_src))
+		return;
+	static const char want[8] = { 'S','W','E','E','T','R','S','C' };
+	for (int i = 0; i < 8; i++)
+		if (extract_src[i] != (uint8_t)want[i]) {
+			log_printf("panic extract: no SWEETRSC\n");
+			return;
+		}
+	uint64_t total = xle64(extract_src + 8);
+	uint32_t bytes = xle32(extract_src + 16);
+	uint32_t need = bytes < (15u << 12) ? bytes : (15u << 12);
+	if (!need) {
+		log_printf("panic extract: empty (total %lu bytes %u)\n", total, bytes);
+		return;
+	}
+	uint64_t start = 4096u + (uint64_t)bytes - need;
+	uint32_t first_blk = (uint32_t)(start / 4096u);
+	uint32_t end_blk = (uint32_t)((start + need + 4095u) / 4096u);
+	uint32_t nblk = end_blk - first_blk;
+	if (nblk > 16) {
+		log_printf("panic extract: too many blocks %u\n", nblk);
+		return;
+	}
+	if (ufs_rescue_read(first_blk, nblk, extract_src)) {
+		log_printf("panic extract: read failed\n");
+		return;
+	}
+	uint32_t off = (uint32_t)(start - (uint64_t)first_blk * 4096u);
+	vzero(extract_out, sizeof(extract_out));
+	vcopy(extract_out + 1024, extract_src + off, need);
+	if (ufs_xnu_ring_write(0, 4, extract_out)) {
+		log_printf("panic extract: ring write failed\n");
+		return;
+	}
+	log_printf("panic extract: %u bytes of %lu -> xnu ring\n", need, total);
+}
+
 static void save_before_jump(void)
 {
 	save_log("jumping to xnu");
@@ -442,6 +507,7 @@ void shim_main(uintptr_t dtb)
 	if (ufs_ok)
 		ramlog_rescue();
 #endif
+	panic_extract_to_ring();
 #ifdef SHIM_SHOWLOG
 	/* Read-only: the shim log on UFS is the previous run's, keep it. */
 	sde_probe();

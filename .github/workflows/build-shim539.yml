@@ -1,0 +1,52 @@
+name: build-shim539
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/**']
+    paths:
+      - "shim/**"
+      - ".github/workflows/build-shim539.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  shim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build shim flat Image (panic extract + sampled fingerprint)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          LLVM_BIN=$(ls -d /usr/lib/llvm-*/bin | head -1)
+          OBJCOPY="$LLVM_BIN/llvm-objcopy"
+          NM="$LLVM_BIN/llvm-nm"
+          READELF="$LLVM_BIN/llvm-readelf"
+          CC="clang --target=aarch64-none-elf"
+          CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra"
+          SRCS="start.S shim.c console.c log.c util.c mmu.c fdt.c loader.c ufs.c spmi.c sde.c showlog.c diag.c disptest.c gpuprobe.c gpufw.S smmuprobe.c ramlog.c"
+          mkdir -p shim/out540
+          objs=
+          for f in $SRCS; do
+            $CC $CFLAGS -c "shim/$f" -o "shim/out540/${f%.*}.o"
+            objs="$objs shim/out540/${f%.*}.o"
+          done
+          abs=$($READELF -r $(echo "$objs" | sed 's| shim/out540/start.o||') | grep -c R_AARCH64_ABS64 || true)
+          echo "abs64=$abs"
+          [ "$abs" = 0 ]
+          $LLVM_BIN/ld.lld -static -nostdlib -T shim/shim.ld --build-id=none -N $objs -o shim/out540/shim.elf
+          $OBJCOPY -O binary shim/out540/shim.elf shim/out540/Image
+          size=$($NM shim/out540/shim.elf | awk '$3=="_end"{print $1}')
+          echo "end=$size"
+          truncate -s $((16#$size)) shim/out540/Image
+          ls -l shim/out540/Image
+          shasum -a 256 shim/out540/Image
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fast540-shim
+          path: shim/out540/Image
+          if-no-files-found: error
