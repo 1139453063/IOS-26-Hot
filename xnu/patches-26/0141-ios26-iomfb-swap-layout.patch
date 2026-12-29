@@ -12,16 +12,18 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 index 3193b0c..b9369c8 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -82,6 +82,8 @@ enum {
+@@ -82,6 +82,10 @@ enum {
  };
  
  #define SWEET_FB_SWAP_REC_SIZE          0x46c
++#define SWEET_FB_SWAP_REC_SIZE_27_3     0x830   /* iOS 27.3 SwapEnd record (+0x88 layer shift) */
++#define SWEET_FB_SWAP_OFF_27_3          0x88
 +#define SWEET_FB_SWAP_REC_SIZE_26       0x588   /* iOS 26 SwapEnd record (+0x48 layer shift) */
 +#define SWEET_FB_SWAP_OFF_26            0x48
  #define SWEET_FB_LAYERS                 4
  #define SWEET_FB_NOTIFY_TYPES           8
  #define SWEET_FB_NOTIFY_VSYNC           5
-@@ -830,7 +832,7 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+@@ -830,7 +834,7 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
  	    kIOUserNotifyOptionCanDrop);
  }
  
@@ -30,13 +32,26 @@ index 3193b0c..b9369c8 100644
  
  IOReturn
  IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-@@ -859,7 +861,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -859,7 +863,28 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			ret = kIOReturnBadArgument;
  			break;
  		}
 -		memcpy(rec, args->structureInput, sizeof(rec));
 +		const uint8_t *in = (const uint8_t *)args->structureInput;
-+		if (args->structureInputSize >= SWEET_FB_SWAP_REC_SIZE_26) {
++		if (args->structureInputSize >= SWEET_FB_SWAP_REC_SIZE_27_3) {
++			static uint32_t sweet_swap27_3_logs;
++			bzero(rec, sizeof(rec));
++			memcpy(rec, in, 0x50);
++			memcpy(rec + 0x50, in + 0x50 + SWEET_FB_SWAP_OFF_27_3,
++			    SWEET_FB_SWAP_REC_SIZE - 0x50);
++			if (sweet_swap27_3_logs < 4) {
++				sweet_swap27_3_logs++;
++				IOLog("SWEET FB: rec830 sz %u swap %x mask %x id %x,%x,%x,%x\n",
++				    (unsigned)args->structureInputSize, get32(in, 0xd8),
++				    get32(in, 0x18c), get32(in, 0xdc), get32(in, 0xe0),
++				    get32(in, 0xe4), get32(in, 0xe8));
++			}
++		} else if (args->structureInputSize >= SWEET_FB_SWAP_REC_SIZE_26) {
 +			bzero(rec, sizeof(rec));
 +			memcpy(rec, in, 0x50);
 +			memcpy(rec + 0x50, in + 0x50 + SWEET_FB_SWAP_OFF_26,
@@ -47,7 +62,7 @@ index 3193b0c..b9369c8 100644
  		fFB->swap(rec);
  		break;
  	}
-@@ -920,9 +930,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -920,9 +945,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
  		bzero(args->structureOutput, args->structureOutputSize);
  	}
