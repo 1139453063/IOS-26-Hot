@@ -1787,57 +1787,39 @@ static int run_fast_boot_after_restore(void)
 	}
 	adopt_ls_csstore(nil);
 
-	/* stage532: keep stage530's try-existing-lsd-first policy but spawn the
-	 * lsfix helper with posix_spawn (fork+ObjC aborts in ObjC fork-safety).
-	 * If existing lsd owns a restored csstore, try it without killing lsd;
-	 * if that blocks past 45s, fall back to kill + launchd respawn and give
-	 * the new lsd up to 300s for its initial scan (stage529 needed ~222s). */
+	/* stage533: the lsd inherited from early boot (started before var_store
+	 * restored /private/var) never answers defaultWorkspace (stage532 try-1
+	 * blocked past 45s).  Always kill it and respawn a fresh lsd after the
+	 * restore, then spawn lsfix without an extra sleep and let it wait up to
+	 * 300s for lsd's initial scan (stage529 took ~242s). */
 	int ls_ok = 0, lst = 0;
 	int ls_rc = -1;
-	if (fresh == 0 && lsd_up > 0) {
-		stage(92, "stage532 fast: existing lsd has csstore; spawn lsfix try-1 (no kill, 45s cap)");
-		int t0 = 0;
-		ls_rc = try_spawn_lsfix(45000, &lst);
-		snprintf(m, sizeof(m), "stage532 fast: try-1 existing lsd rc=%d status=0x%x", ls_rc, lst);
-		stage(120, m);
-		if (ls_rc == 0) ls_ok = 1;
-		(void)t0;
+	int kl = proc_action("lsd", 1);
+	stage(107, "stage533 fast: kill pre-restore lsd, respawn fresh (SpringBoard waits for lsfix)");
+	int gone_ms = 0;
+	while (proc_action("lsd", 0) > 0 && gone_ms < 30000) {
+		usleep(200000);
+		gone_ms += 200;
 	}
-	if (!ls_ok) {
-		int kl = proc_action("lsd", 1);
-		stage(107, "stage532 fast: fallback kill lsd (SpringBoard waits for lsfix)");
-		/* Wait until the old lsd process actually leaves before relying on
-		 * launchd's ~10s respawn throttle; count==1 right after SIGKILL may
-		 * still be the dying old process (defaultWorkspace then blocks). */
-		int gone_ms = 0;
-		while (proc_action("lsd", 0) > 0 && gone_ms < 30000) {
-			usleep(200000);
-			gone_ms += 200;
-		}
-		int still = proc_action("lsd", 0);
-		snprintf(m, sizeof(m), "stage532 fast: killed lsd=%d old_gone=%d waited=%dms",
-			kl, still == 0, gone_ms);
-		stage(108, m);
-		sleep(12);   /* > launchd's 10s respawn throttle */
-		int lsd_count = 0;
-		for (int i = 0; i < 60; i++) {
-			lsd_count = proc_action("lsd", 0);
-			if (lsd_count > 0) break;
-			usleep(500000);
-		}
-		snprintf(m, sizeof(m), "stage532 fast: lsd respawn count=%d%s", lsd_count,
-		         lsd_count > 0 ? "" : " NOT seen after 42s");
-		stage(108, m);
-		sleep(lsd_count > 0 ? 4 : 2);
-		ls_rc = try_spawn_lsfix(300000, &lst);
-		ls_ok = (ls_rc == 0);
-		snprintf(m, sizeof(m), "stage532 fast: try-2 respawned lsd rc=%d ok=%d status=0x%x",
-			ls_rc, ls_ok, lst);
-		stage(122, m);
-	} else {
-		snprintf(m, sizeof(m), "stage532 fast: try-1 existing lsd finished ok=1 status=0x%x", lst);
-		stage(122, m);
+	int still = proc_action("lsd", 0);
+	snprintf(m, sizeof(m), "stage533 fast: killed lsd=%d old_gone=%d waited=%dms",
+		kl, still == 0, gone_ms);
+	stage(108, m);
+	sleep(12);   /* > launchd's 10s respawn throttle */
+	int lsd_count = 0;
+	for (int i = 0; i < 60; i++) {
+		lsd_count = proc_action("lsd", 0);
+		if (lsd_count > 0) break;
+		usleep(500000);
 	}
+	snprintf(m, sizeof(m), "stage533 fast: lsd respawn count=%d%s", lsd_count,
+	         lsd_count > 0 ? "" : " NOT seen after 42s");
+	stage(108, m);
+	ls_rc = try_spawn_lsfix(300000, &lst);
+	ls_ok = (ls_rc == 0);
+	snprintf(m, sizeof(m), "stage533 fast: fresh lsd lsfix rc=%d ok=%d status=0x%x",
+	         ls_rc, ls_ok, lst);
+	stage(122, m);
 	if (ls_ok) {
 		stage(123, "fastboot: skip foreground var_store save (watcher only)");
 		run_var_store("watch", "600", 0, 1, NULL);
