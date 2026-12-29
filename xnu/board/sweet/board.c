@@ -12,6 +12,7 @@
 #include "board.h"
 
 extern void sweet_input_init(void);
+extern void sweet_display_init(void);
 
 struct sweet_board_driver {
 	const char *name;
@@ -20,6 +21,7 @@ struct sweet_board_driver {
 
 static const struct sweet_board_driver sweet_board_drivers[] = {
 	{ "input", sweet_input_init },
+	{ "display", sweet_display_init },
 };
 
 const struct sweet_board *

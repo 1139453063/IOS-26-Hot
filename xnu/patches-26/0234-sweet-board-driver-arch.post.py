@@ -20,7 +20,7 @@ assert (repo / "xnu/board/sweet/board.dts").exists(), f"board package not found 
 
 dst = Path("bsd/dev/board/sweet")
 dst.mkdir(parents=True, exist_ok=True)
-for name in ("board.h", "board.c", "input.c"):
+for name in ("board.h", "board.c", "input.c", "display.c"):
     shutil.copyfile(repo / "xnu/board/sweet" / name, dst / name)
 
 subprocess.check_call([sys.executable, str(repo / "xnu/board/sweet/gen_board.py"),
@@ -39,7 +39,8 @@ s = cf.read_text()
 old = "bsd/dev/sweet_nex3.c\t\t\tstandard\n"
 assert old in s, "sweet_nex3.c entry missing from bsd/conf/files"
 new = ("bsd/dev/board/sweet/board.c\t\tstandard\n"
-       "bsd/dev/board/sweet/input.c\t\tstandard\n")
+       "bsd/dev/board/sweet/input.c\t\tstandard\n"
+       "bsd/dev/board/sweet/display.c\t\tstandard\n")
 if "bsd/dev/board/sweet/board.c" not in s:
     s = s.replace(old, new, 1)
     cf.write_text(s)

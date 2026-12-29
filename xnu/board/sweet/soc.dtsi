@@ -16,4 +16,9 @@
 		cnfg = <0x0c40a000>;
 		observer = <0x0e600000>;
 	};
+
+	display {
+		mdp-phys = <0x0ae00000>;
+		smmu-phys = <0x15000000>;
+	};
 };

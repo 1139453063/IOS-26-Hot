@@ -55,6 +55,12 @@ struct sweet_board {
 	uint32_t key_gpio1_reg;
 	uint32_t key_gpio6_reg;
 	uint32_t key_poll_ms;
+
+	/* soc.dtsi display { } + board.dts display { } */
+	uint32_t disp_mdp_phys;
+	uint32_t disp_smmu_phys;
+	uint32_t disp_panel_w;
+	uint32_t disp_panel_h;
 };
 
 const struct sweet_board *sweet_board_get(void);

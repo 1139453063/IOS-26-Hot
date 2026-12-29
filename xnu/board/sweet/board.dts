@@ -38,4 +38,9 @@
 		key-gpio6-reg = <0xc510>;
 		key-poll-ms = <15>;
 	};
+
+	display {
+		panel-w = <1080>;
+		panel-h = <2256>;
+	};
 };
