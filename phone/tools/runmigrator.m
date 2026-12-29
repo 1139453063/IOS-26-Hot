@@ -1253,9 +1253,10 @@ static int lsfix_main(void)
 	@autoreleasepool {
 		int fast = getenv("SWEET_LSFIX_FAST") != NULL;
 		lslog("start pid=%d fast=%d\n", (int)getpid(), fast);
-		/* lsd is started by launchd around uptime 57-132s; give it a moment
-		 * after we kill it.  Fast boot only needs the respawned lsd. */
-		sleep(fast ? 2 : 12);
+		/* lsd is started by launchd around uptime 57-132s; slow path gives it
+		 * a moment after we kill it.  Fast path is forked only after lsd (existing
+		 * or respawned by the parent) is already up, so just yield briefly. */
+		if (fast) usleep(200000); else sleep(12);
 		void *mcs = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW | RTLD_GLOBAL);
 		lslog("dlopen MobileCoreServices=%p err=%s\n", mcs, mcs ? "ok" : (dlerror() ?: "?"));
 		Class wscls = NSClassFromString(@"LSApplicationWorkspace");
@@ -1699,6 +1700,39 @@ static int lsd_container_has_csstore(NSString *dir)
 	return 0;
 }
 
+static int try_fork_lsfix(int timeout_ms, int *out_status)
+{
+	setenv("SWEET_LSFIX_FAST", "1", 1);
+	pid_t p = fork();
+	if (p < 0) {
+		return -1;
+	}
+	if (p == 0) {
+		int rc = lsfix_main();
+		_exit(rc & 0xff);
+	}
+	int st = 0, done = 0;
+	for (int waited = 0; waited < timeout_ms; waited += 100) {
+		pid_t w = waitpid(p, &st, WNOHANG);
+		if (w == p || (w < 0 && errno != EINTR)) {
+			done = 1;
+			break;
+		}
+		usleep(100000);
+	}
+	if (!done) {
+		kill(p, SIGKILL);
+		for (;;) {
+			pid_t w = waitpid(p, &st, 0);
+			if (w == p || (w < 0 && errno != EINTR)) break;
+		}
+		if (out_status) *out_status = -1;
+		return 1; /* timeout: likely blocked in defaultWorkspace on an unusable lsd */
+	}
+	if (out_status) *out_status = st;
+	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 2;
+}
+
 static int run_fast_boot_after_restore(void)
 {
 	char m[192];
@@ -1744,47 +1778,57 @@ static int run_fast_boot_after_restore(void)
 	}
 	adopt_ls_csstore(nil);
 
-	int kl = proc_action("lsd", 1);
-	snprintf(m, sizeof(m), "fastboot killed lsd=%d (SpringBoard waits for lsfix)", kl);
-	stage(107, m);
-	/* Launchd throttles the respawned lsd for ~10s.  Calling
-	 * -[LSApplicationWorkspace defaultWorkspace] before the new lsd has
-	 * registered its XPC service makes that call block forever.  Wait
-	 * until a new lsd pid is visible, then give it a few seconds to
-	 * finish bootstrap registration before spawning lsfix. */
-	sleep(12);   /* > launchd's 10s respawn throttle; avoids touching dying lsd */
-	int new_lsd_pid = 0;
-	for (int i = 0; i < 60; i++) {
-		new_lsd_pid = proc_action("lsd", 0);
-		if (new_lsd_pid > 0) break;
-		usleep(500000);
+	/* stage530: fork lsfix instead of posix_spawn'ing the dylib.  posix_spawn
+	 * spent ~16s in dyld before the child printed its first line at t=72.77.
+	 * Also, when the already-running lsd owns a restored container with a
+	 * valid csstore (fresh==0), try it FIRST without killing lsd at all.
+	 * Only fall back to kill+launchd-respawn if defaultWorkspace blocks. */
+	int ls_ok = 0, lst = 0;
+	int ls_rc = -1;
+	if (fresh == 0 && lsd_up > 0) {
+		stage(92, "stage530 fast: existing lsd has csstore; fork lsfix try-1 (no kill)");
+		int t0 = 0;
+		ls_rc = try_fork_lsfix(15000, &lst);
+		snprintf(m, sizeof(m), "stage530 fast: try-1 existing lsd rc=%d status=0x%x", ls_rc, lst);
+		stage(120, m);
+		if (ls_rc == 0) ls_ok = 1;
+		(void)t0;
 	}
-	char rlsd[128];
-	snprintf(rlsd, sizeof(rlsd), "fastboot lsd respawn pid=%d%s", new_lsd_pid,
-	         new_lsd_pid > 0 ? "" : " NOT seen after 42s");
-	stage(108, rlsd);
-	sleep(new_lsd_pid > 0 ? 4 : 2);
-
-	setenv("SWEET_LSFIX_FAST", "1", 1);
-	const char *selfpath = "/private/var/local/lib/librootfix9.dylib";
-	char *lsargv[4] = { (char *)selfpath, (char *)"--child", (char *)"lsfix", NULL };
-	pid_t lsp = 0;
-	int lsrc = posix_spawn(&lsp, selfpath, NULL, NULL, lsargv, environ);
-	if (lsrc != 0) {
-		char lm[64];
-		snprintf(lm, sizeof(lm), "fast lsfix posix_spawn failed rc=%d", lsrc);
-		stage(121, lm);
-		return 0;
+	if (!ls_ok) {
+		int kl = proc_action("lsd", 1);
+		stage(107, "stage530 fast: fallback kill lsd (SpringBoard waits for lsfix)");
+		/* Wait until the old lsd process actually leaves before relying on
+		 * launchd's ~10s respawn throttle; count==1 right after SIGKILL may
+		 * still be the dying old process (defaultWorkspace then blocks). */
+		int gone_ms = 0;
+		while (proc_action("lsd", 0) > 0 && gone_ms < 30000) {
+			usleep(200000);
+			gone_ms += 200;
+		}
+		int still = proc_action("lsd", 0);
+		snprintf(m, sizeof(m), "stage530 fast: killed lsd=%d old_gone=%d waited=%dms",
+			kl, still == 0, gone_ms);
+		stage(108, m);
+		sleep(12);   /* > launchd's 10s respawn throttle */
+		int lsd_count = 0;
+		for (int i = 0; i < 60; i++) {
+			lsd_count = proc_action("lsd", 0);
+			if (lsd_count > 0) break;
+			usleep(500000);
+		}
+		snprintf(m, sizeof(m), "stage530 fast: lsd respawn count=%d%s", lsd_count,
+		         lsd_count > 0 ? "" : " NOT seen after 42s");
+		stage(108, m);
+		sleep(lsd_count > 0 ? 4 : 2);
+		ls_rc = try_fork_lsfix(90000, &lst);
+		ls_ok = (ls_rc == 0);
+		snprintf(m, sizeof(m), "stage530 fast: try-2 respawned lsd rc=%d ok=%d status=0x%x",
+			ls_rc, ls_ok, lst);
+		stage(122, m);
+	} else {
+		snprintf(m, sizeof(m), "stage530 fast: try-1 existing lsd finished ok=1 status=0x%x", lst);
+		stage(122, m);
 	}
-	stage(121, "fast lsfix child spawned; waiting");
-	int lst = 0;
-	for (;;) {
-		pid_t w = waitpid(lsp, &lst, 0);
-		if (w == lsp || (w < 0 && errno != EINTR)) break;
-	}
-	int ls_ok = WIFEXITED(lst) && WEXITSTATUS(lst) == 0;
-	snprintf(m, sizeof(m), "fast lsfix child finished ok=%d status=0x%x", ls_ok, lst);
-	stage(122, m);
 	if (ls_ok) {
 		stage(123, "fastboot: skip foreground var_store save (watcher only)");
 		run_var_store("watch", "600", 0, 1, NULL);
