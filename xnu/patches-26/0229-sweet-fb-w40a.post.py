@@ -47,6 +47,46 @@ sweet_w40a_pixel(const uint8_t *p)
         raise SystemExit(f"0229: last anchor count={s.count(old_last)}")
     s = s.replace(old_last, new_last, 1)
 
+    old_origin = """		/* Logical (presented) display coordinates -> panel coordinates. */
+		dx -= fOffX;
+		dy -= fOffY;
+		if (dx < 0) {
+			sx -= dx;
+			w += dx;
+			dx = 0;
+		}
+		if (dy < 0) {
+			sy -= dy;
+			h += dy;
+			dy = 0;
+		}"""
+    new_origin = """		/*
+		 * 0230: iOS 27.3 swaps native 1080x2256 w40a surfaces whose
+		 * rectangle is already in panel pixels, not in the 1125x2499
+		 * logical canvas.  Applying the old centre crop copied only
+		 * 1058x2177 at (0,0) and left the old console on the right
+		 * 22 columns (and bottom rows).  Map native surfaces 1:1.
+		 */
+		bool native = (s->pixelFormat == SWEET_FB_FORMAT_W40A);
+		if (!native) {
+			/* Logical (presented) display coordinates -> panel coordinates. */
+			dx -= fOffX;
+			dy -= fOffY;
+			if (dx < 0) {
+				sx -= dx;
+				w += dx;
+				dx = 0;
+			}
+			if (dy < 0) {
+				sy -= dy;
+				h += dy;
+				dy = 0;
+			}
+		}"""
+    if s.count(old_origin) != 1:
+        raise SystemExit(f"0229: origin anchor count={s.count(old_origin)}")
+    s = s.replace(old_origin, new_origin, 1)
+
     old_copy = """		if (src != 0 && bpe == 4) {
 			for (int32_t y = 0; y < h; y++) {
 				copyRow((uint32_t)dx, (uint32_t)(dy + y),
@@ -72,6 +112,10 @@ sweet_w40a_pixel(const uint8_t *p)
 					}
 					copyRow((uint32_t)dx, (uint32_t)(dy + y), wline, nw);
 				}
+			}
+			if (native && dy + h < (int32_t)fHeight) {
+				bzero((void *)(fPixels + (uint64_t)(dy + h) * fRowBytes),
+				    (size_t)(fHeight - (dy + h)) * fRowBytes);
 			}
 		}"""
     if s.count(old_copy) != 1:
