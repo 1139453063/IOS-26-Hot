@@ -200,7 +200,10 @@ run_var_store_load(void)
 		return -1;
 	}
 	if (pid == 0) {
-		execve(path, argv, environ);
+		/* Do NOT inherit launchd.darwin's DYLD_INSERT_LIBRARIES (which
+		 * names this dylib): var_store is dynamically linked and dyld
+		 * would load us again, recursing into another var_store load. */
+		execve(path, argv, (char *const *)0);
 		_exit(127);
 	}
 	for (int i = 0; i < 2400; i++) {
@@ -238,8 +241,28 @@ hot_early_init(void)
 	}
 	done = true;
 
+	/* Never let launchd propagate our injection env to the daemons it
+	 * spawns (or to our var_store child).  The kernel adds this variable
+	 * for launchd.darwin only; clear it as soon as we have been loaded. */
+	(void)unsetenv("DYLD_INSERT_LIBRARIES");
+
 	elog("sweet-early: launchd.darwin constructor pid=%d prog=%s -> ios-hyper style var_store restore\n",
 	    (int)getpid(), name);
+
+	/* One-shot per boot: ramfs is fresh each boot, so an existing marker
+	 * means a later process somehow loaded this dylib; never recurse. */
+	(void)mkdir_p_owner("/private/var/local", 0777, 0, 0);
+	{
+		int started = open("/private/var/local/early-launchd-started",
+		    O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (started < 0 && errno == EEXIST) {
+			elog("sweet-early: early-launchd-started exists -> skip duplicate restore\n");
+			return;
+		}
+		if (started >= 0) {
+			(void)close(started);
+		}
+	}
 
 	/* First lay the migration-done markers into the fresh ramfs (same data
 	 * ios-hyper bakes into its Data skeleton). */
