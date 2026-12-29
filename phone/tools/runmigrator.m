@@ -1700,16 +1700,23 @@ static int lsd_container_has_csstore(NSString *dir)
 	return 0;
 }
 
-static int try_fork_lsfix(int timeout_ms, int *out_status)
+static int try_spawn_lsfix(int timeout_ms, int *out_status)
 {
+	/* stage532: do NOT fork() and enter ObjC in the child.  Migrator is
+	 * multithreaded (libdispatch/NSFileManager), so the forked child aborted
+	 * in +[UMMobileKeyBag initialize]: "may have been in progress in another
+	 * thread when fork() was called" (stage531 status 0x6 at t=37.95).  Use
+	 * posix_spawn of librootfix9.dylib --child lsfix again (~16s dyld at
+	 * worst), but keep it pointed at the already-running restored lsd without
+	 * killing lsd first. */
 	setenv("SWEET_LSFIX_FAST", "1", 1);
-	pid_t p = fork();
-	if (p < 0) {
-		return -1;
-	}
-	if (p == 0) {
-		int rc = lsfix_main();
-		_exit(rc & 0xff);
+	const char *selfpath = "/private/var/local/lib/librootfix9.dylib";
+	char *largs[4] = { (char *)selfpath, (char *)"--child", (char *)"lsfix", NULL };
+	pid_t p = 0;
+	int rc = posix_spawn(&p, selfpath, NULL, NULL, largs, environ);
+	if (rc != 0) {
+		if (out_status) *out_status = -rc;
+		return 3;
 	}
 	int st = 0, done = 0;
 	for (int waited = 0; waited < timeout_ms; waited += 100) {
@@ -1778,25 +1785,25 @@ static int run_fast_boot_after_restore(void)
 	}
 	adopt_ls_csstore(nil);
 
-	/* stage530: fork lsfix instead of posix_spawn'ing the dylib.  posix_spawn
-	 * spent ~16s in dyld before the child printed its first line at t=72.77.
-	 * Also, when the already-running lsd owns a restored container with a
-	 * valid csstore (fresh==0), try it FIRST without killing lsd at all.
-	 * Only fall back to kill+launchd-respawn if defaultWorkspace blocks. */
+	/* stage532: keep stage530's try-existing-lsd-first policy but spawn the
+	 * lsfix helper with posix_spawn (fork+ObjC aborts in ObjC fork-safety).
+	 * If existing lsd owns a restored csstore, try it without killing lsd;
+	 * if that blocks past 45s, fall back to kill + launchd respawn and give
+	 * the new lsd up to 300s for its initial scan (stage529 needed ~222s). */
 	int ls_ok = 0, lst = 0;
 	int ls_rc = -1;
 	if (fresh == 0 && lsd_up > 0) {
-		stage(92, "stage530 fast: existing lsd has csstore; fork lsfix try-1 (no kill)");
+		stage(92, "stage532 fast: existing lsd has csstore; spawn lsfix try-1 (no kill, 45s cap)");
 		int t0 = 0;
-		ls_rc = try_fork_lsfix(15000, &lst);
-		snprintf(m, sizeof(m), "stage530 fast: try-1 existing lsd rc=%d status=0x%x", ls_rc, lst);
+		ls_rc = try_spawn_lsfix(45000, &lst);
+		snprintf(m, sizeof(m), "stage532 fast: try-1 existing lsd rc=%d status=0x%x", ls_rc, lst);
 		stage(120, m);
 		if (ls_rc == 0) ls_ok = 1;
 		(void)t0;
 	}
 	if (!ls_ok) {
 		int kl = proc_action("lsd", 1);
-		stage(107, "stage530 fast: fallback kill lsd (SpringBoard waits for lsfix)");
+		stage(107, "stage532 fast: fallback kill lsd (SpringBoard waits for lsfix)");
 		/* Wait until the old lsd process actually leaves before relying on
 		 * launchd's ~10s respawn throttle; count==1 right after SIGKILL may
 		 * still be the dying old process (defaultWorkspace then blocks). */
@@ -1806,7 +1813,7 @@ static int run_fast_boot_after_restore(void)
 			gone_ms += 200;
 		}
 		int still = proc_action("lsd", 0);
-		snprintf(m, sizeof(m), "stage530 fast: killed lsd=%d old_gone=%d waited=%dms",
+		snprintf(m, sizeof(m), "stage532 fast: killed lsd=%d old_gone=%d waited=%dms",
 			kl, still == 0, gone_ms);
 		stage(108, m);
 		sleep(12);   /* > launchd's 10s respawn throttle */
@@ -1816,17 +1823,17 @@ static int run_fast_boot_after_restore(void)
 			if (lsd_count > 0) break;
 			usleep(500000);
 		}
-		snprintf(m, sizeof(m), "stage530 fast: lsd respawn count=%d%s", lsd_count,
+		snprintf(m, sizeof(m), "stage532 fast: lsd respawn count=%d%s", lsd_count,
 		         lsd_count > 0 ? "" : " NOT seen after 42s");
 		stage(108, m);
 		sleep(lsd_count > 0 ? 4 : 2);
-		ls_rc = try_fork_lsfix(90000, &lst);
+		ls_rc = try_spawn_lsfix(300000, &lst);
 		ls_ok = (ls_rc == 0);
-		snprintf(m, sizeof(m), "stage530 fast: try-2 respawned lsd rc=%d ok=%d status=0x%x",
+		snprintf(m, sizeof(m), "stage532 fast: try-2 respawned lsd rc=%d ok=%d status=0x%x",
 			ls_rc, ls_ok, lst);
 		stage(122, m);
 	} else {
-		snprintf(m, sizeof(m), "stage530 fast: try-1 existing lsd finished ok=1 status=0x%x", lst);
+		snprintf(m, sizeof(m), "stage532 fast: try-1 existing lsd finished ok=1 status=0x%x", lst);
 		stage(122, m);
 	}
 	if (ls_ok) {
