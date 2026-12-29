@@ -176,9 +176,17 @@ nx_keys_thread(void *arg, wait_result_t result)
 		okp = nx_spmi_read(apon, NEX3_BOARD->key_pon_reg, &pon);
 		ok1 = nx_spmi_read(agpio1, NEX3_BOARD->key_gpio1_reg, &g1);
 		ok6 = nx_spmi_read(agpio6, NEX3_BOARD->key_gpio6_reg, &g6);
-		now[0] = ok1 && !(g1 & 1u);   /* power: PM8150 GPIO1 active low */
-		now[1] = ok6 && !(g6 & 1u);   /* vol up: PM8150 GPIO6 active low */
-		now[2] = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u); /* TLMM96 active low */
+		/* stage535: power is wired to PM8150 PON KPDPWR, NOT GPIO1!
+		 * Old iOS16 sweet_keys.c and shim read_keys both use PON 0x810
+		 * bit0=KPDPWR (idle value is 0x4, bit2 set).  Stage531-534
+		 * ignored pon and polled GPIO1 (0xc010), which is not the
+		 * power key -> power still dead.  Vol-up is GPIO6 (0xc510)
+		 * active low; vol-down is TLMM96 active low and/or PON RESIN
+		 * (0x810 bit1). */
+		now[0] = okp && ((pon & 1u) != 0);          /* power: PON KPDPWR bit0 */
+		now[1] = ok6 && !(g6 & 1u);                 /* vol up: PM8150 GPIO6 active low */
+		now[2] = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u) ||
+		         (okp && ((pon & 2u) != 0));        /* vol down: TLMM96 or PON RESIN bit1 */
 		if (!ok1 || !ok6) {
 			if ((errors++ % 250u) == 0) {
 				printf("NEX3 KEYS: read error g1-ok=%d g6-ok=%d arb=%#x\n",
@@ -188,7 +196,7 @@ nx_keys_thread(void *arg, wait_result_t result)
 			errors = 0;
 		}
 		for (int k = 0; k < 3; ++k) {
-			if ((k == 2 || (k == 0 ? ok1 : ok6)) && now[k] != state[k]) {
+			if ((k == 2 || (k == 0 ? okp : ok6)) && now[k] != state[k]) {
 				state[k] = now[k];
 				printf("NEX3 KEYS: key=%d down=%d pon=%#x g1=%#x g6=%#x\n",
 				    k, state[k], pon, g1, g6);
