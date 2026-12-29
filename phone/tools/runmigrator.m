@@ -1291,7 +1291,9 @@ static int lsfix_main(void)
 				usleep(2000000);
 			}
 		}
+		lslog("post-initial: querying sb; running=%d\n", proc_action("SpringBoard", 0));
 		BOOL sb = [ws applicationIsInstalled:@"com.apple.springboard"];
+		lslog("post-initial: sb=%d; counting workspace\n", (int)sb);
 		lslog("final total=%lu sb=%d\n", ls_count(ws), (int)sb);
 		if (sb) {
 			/* stage533: do not kill an already-running SpringBoard; stage529
@@ -1716,11 +1718,17 @@ static int try_spawn_lsfix(int timeout_ms, int *out_status)
 	pid_t p = 0;
 	int rc = posix_spawn(&p, selfpath, NULL, NULL, largs, environ);
 	if (rc != 0) {
+		fprintf(stderr, "try_spawn_lsfix: posix_spawn rc=%d\n", rc); fflush(stderr);
 		if (out_status) *out_status = -rc;
 		return 3;
 	}
+	/* stage534: use a mono_seconds() wall-clock deadline.  The old loop
+	 * counted 100ms per usleep iteration, but usleep on this port sleeps
+	 * several times longer than requested (stage533 try-1 never timed out). */
+	double t_start = mono_seconds();
+	double deadline = t_start + (double)timeout_ms / 1000.0;
 	int st = 0, done = 0;
-	for (int waited = 0; waited < timeout_ms; waited += 100) {
+	while (mono_seconds() < deadline) {
 		pid_t w = waitpid(p, &st, WNOHANG);
 		if (w == p || (w < 0 && errno != EINTR)) {
 			done = 1;
@@ -1728,13 +1736,20 @@ static int try_spawn_lsfix(int timeout_ms, int *out_status)
 		}
 		usleep(100000);
 	}
+	fprintf(stderr, "try_spawn_lsfix: pid=%d done=%d elapsed=%.2fs timeout=%dms\n",
+		(int)p, done, mono_seconds() - t_start, timeout_ms); fflush(stderr);
 	if (!done) {
-		kill(p, SIGKILL);
+		int kr = kill(p, SIGKILL);
+		fprintf(stderr, "try_spawn_lsfix: TIMEOUT kill(%d)=%d errno=%d\n",
+			(int)p, kr, errno); fflush(stderr);
+		int reaped = 0;
 		for (int i = 0; i < 30; i++) {
 			pid_t w = waitpid(p, &st, WNOHANG);
-			if (w == p || (w < 0 && errno != EINTR)) break;
+			if (w == p) { reaped = 1; break; }
+			if (w < 0 && errno != EINTR) break;
 			usleep(100000);
 		}
+		fprintf(stderr, "try_spawn_lsfix: timeout reap=%d\n", reaped); fflush(stderr);
 		if (out_status) *out_status = -1;
 		return 1; /* timeout: likely blocked in defaultWorkspace on an unusable lsd */
 	}
