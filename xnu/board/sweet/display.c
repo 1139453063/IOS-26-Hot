@@ -96,8 +96,9 @@ static struct {
 	bool setup_tried, setup_ok, failed;
 	bool showing;
 	uint32_t out_w, out_h;
-	uint32_t frames, faults;
-	uint32_t dim;
+	uint32_t frames, faults, latched, kicked, unlatched;
+	uint32_t dim, last_dim_alpha;
+	bool dim_valid;
 	struct dd_saved saved;
 	struct dd_slot slot[DD_SLOTS];
 } dd;
@@ -133,6 +134,35 @@ dd_tlb_flush(void)
 	for (int i = 0; i < 1000 && (dd_rd(dd.cb, 0x7f4) & 1); i++) {
 		delay(10);
 	}
+}
+
+static void
+dd_flush_wait(uint32_t bits)
+{
+	vm_offset_t ctl = dd.mdp + DD_CTL0;
+	uint32_t wait = bits & ((1u << 0) | (1u << 6));
+
+	/* Flush VIG0 (and LM0 when its dim stage changed), then wait for SDE to
+	 * take the registers; if autorefresh does not, kick CTL_START like
+	 * ios-hyper does. */
+	dd_wr(ctl, 0x18, bits | (1u << 17));
+	for (int us = 0; us < 25000; us += 100) {
+		if ((dd_rd(ctl, 0x18) & wait) == 0) {
+			dd.latched++;
+			return;
+		}
+		delay(100);
+	}
+	dd_wr(ctl, 0x1c, 1);             /* CTL_START */
+	dd.kicked++;
+	for (int us = 0; us < 25000; us += 100) {
+		if ((dd_rd(ctl, 0x18) & wait) == 0) {
+			dd.latched++;
+			return;
+		}
+		delay(100);
+	}
+	dd.unlatched++;
 }
 
 static void
@@ -518,22 +548,27 @@ sweet_display_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, 
 	return s;
 }
 
-static void
+static bool
 dd_program_dim(void)
 {
 	vm_offset_t lm = dd.mdp + DD_LM0;
 	uint32_t alpha;
 
 	if (!dd.dim) {
-		return;
+		return false;
 	}
 	alpha = sweet_backlight_alpha;
 	if (alpha > 255u) {
 		alpha = 255u;
 	}
+	if (dd.dim_valid && dd.last_dim_alpha == alpha) {
+		return false;
+	}
+	dd.dim_valid = true;
+	dd.last_dim_alpha = alpha;
 	if (alpha == 0) {
 		dd_wr(lm, 0x38, 0);
-		return;
+		return true;
 	}
 	dd_wr(lm, 0x40, 0);                         /* color_0: blue/green */
 	dd_wr(lm, 0x44, (alpha & 0xffu) << 20);     /* color_1: 12-bit red + alpha */
@@ -542,6 +577,7 @@ dd_program_dim(void)
 	dd_wr(lm, 0x3c, (alpha << 16) | (0xffu - alpha));
 	/* stage 1 non-exclusive color-fill dim: enable bit16, FG/BG const alpha */
 	dd_wr(lm, 0x38, (1u << 16) | (1u << 8));
+	return true;
 }
 
 int
@@ -549,7 +585,7 @@ sweet_display_show(uint64_t key, uint32_t offset, uint32_t w, uint32_t h, uint32
 {
 	int s;
 	uint64_t iova;
-	uint32_t step_h, step_v;
+	uint32_t step_h, step_v, fmask;
 	vm_offset_t vig = dd.mdp + DD_VIG_BASE, sc = vig + DD_VIG_QSEED;
 	vm_offset_t ctl = dd.mdp + DD_CTL0;
 
@@ -602,18 +638,22 @@ sweet_display_show(uint64_t key, uint32_t offset, uint32_t w, uint32_t h, uint32
 	dd_wr(sc, 0x48, (dd.out_h << 16) | dd.out_w);
 	/* enable, RGB bilinear, blend, not DX, alpha bilinear (same as ios-hyper) */
 	dd_wr(sc, 0x4, 1u | (3u << 16) | (1u << 31) | (1u << 14) | (1u << 10) | (1u << 29));
-	dd_program_dim();
 
+	fmask = 1u << 0;                           /* VIG0 */
+	if (dd_program_dim()) {
+		fmask |= 1u << 6;                  /* LM0 stage1 dim changed */
+	}
 	__asm__ volatile("dsb sy" ::: "memory");
-	dd_wr(ctl, 0x18, (1u << 0) | (1u << 6) | (1u << 17)); /* VIG0 | LM0 | CTL flush */
+	dd_flush_wait(fmask);
 	dd.showing = true;
 	dd.frames++;
 
 	if ((dd.frames & 1023u) == 1u) {
 		uint32_t fsr = dd_rd(dd.cb, 0x58);
-		printf("SWEET DD: %s %ux%u pitch=%u -> %ux%u IOVA=%#llx frame=%u FSR=%#x flush=%#x\n",
+		printf("SWEET DD: %s %ux%u pitch=%u -> %ux%u IOVA=%#llx frame=%u FSR=%#x flush=%#x take=%u/%u/%u\n",
 		    dd.showing ? "show" : "first", w, h, pitch, dd.out_w, dd.out_h,
-		    (unsigned long long)iova, dd.frames, fsr, dd_rd(ctl, 0x18));
+		    (unsigned long long)iova, dd.frames, fsr, dd_rd(ctl, 0x18),
+		    dd.latched, dd.kicked, dd.unlatched);
 		if ((fsr & 0x1feu) != 0) {
 			dd.faults++;
 			printf("SWEET DD: fault FSR=%#x FAR=%#x%08x, restoring fallback\n",
@@ -640,7 +680,6 @@ sweet_display_off(void)
 {
 	vm_offset_t v = dd.mdp + DD_VIG_BASE, sc = v + DD_VIG_QSEED;
 	vm_offset_t lm = dd.mdp + DD_LM0;
-	vm_offset_t ctl = dd.mdp + DD_CTL0;
 
 	if (!dd.showing || !dd.mdp_ok) {
 		return;
@@ -674,8 +713,10 @@ sweet_display_off(void)
 	dd_wr(lm, 0x44, dd.saved.lm_s1_c1);
 	dd_wr(lm, 0x48, dd.saved.lm_s1_size);
 	dd_wr(lm, 0x4c, dd.saved.lm_s1_xy);
-	dd_wr(ctl, 0x18, (1u << 0) | (1u << 6) | (1u << 17));
+	__asm__ volatile("dsb sy" ::: "memory");
+	dd_flush_wait((1u << 0) | (1u << 6));
 	dd.showing = false;
+	dd.dim_valid = false;
 	printf("SWEET DD: off, VIG0 restored to %#x/%#x/%#x\n", dd.saved.src_size,
 	    dd.saved.out_size, dd.saved.src0);
 }
