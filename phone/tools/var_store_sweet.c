@@ -1268,8 +1268,7 @@ stat_note(const char *rel, uint32_t kind, uint64_t size)
 		if (ntstats >= TSTATS)
 			return;
 		hit = ntstats++;
-		strncpy(tstats[hit].key, key, sizeof(tstats[hit].key) - 1);
-		tstats[hit].key[sizeof(tstats[hit].key) - 1] = 0;
+		strcpy(tstats[hit].key, key);
 		tstats[hit].bytes = 0;
 		tstats[hit].files = 0;
 	}
