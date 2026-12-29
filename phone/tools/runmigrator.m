@@ -1233,7 +1233,7 @@ static int lsfix_main(void)
 		lslog("start pid=%d fast=%d\n", (int)getpid(), fast);
 		/* lsd is started by launchd around uptime 57-132s; give it a moment
 		 * after we kill it.  Fast boot only needs the respawned lsd. */
-		sleep(fast ? 4 : 12);
+		sleep(fast ? 10 : 12);
 		void *mcs = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW | RTLD_GLOBAL);
 		lslog("dlopen MobileCoreServices=%p err=%s\n", mcs, mcs ? "ok" : (dlerror() ?: "?"));
 		Class wscls = NSClassFromString(@"LSApplicationWorkspace");
@@ -1661,6 +1661,22 @@ static void bench_run(void)
 	fflush(stderr);
 }
 
+static int lsd_container_has_csstore(NSString *dir)
+{
+	NSString *cache = [dir stringByAppendingPathComponent:@"Library/Caches"];
+	NSArray *fs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache error:NULL];
+	for (NSString *f in fs) {
+		const char *nm = [f UTF8String];
+		const char *base = nm;
+		if (!strncmp(base, "SystemDataOnly-", 15)) base += 15;
+		size_t len = strlen(nm);
+		if (strncmp(base, "com.apple.LaunchServices-", 25) == 0 &&
+		    len >= 9 && strcmp(nm + len - 8, ".csstore") == 0)
+			return 1;
+	}
+	return 0;
+}
+
 static int run_fast_boot_after_restore(void)
 {
 	char m[192];
@@ -1673,20 +1689,13 @@ static int run_fast_boot_after_restore(void)
 	 * and the respawned lsd cold-scans all apps.  Wait until lsd is up and
 	 * a com.apple.lsd container directory newer than varstore-restored
 	 * exists, then seed every container (including the fresh one). */
-	struct stat markst;
-	time_t mark_t = 0;
-	if (stat("/private/var/local/varstore-restored", &markst) == 0) {
-		mark_t = markst.st_mtime;
-	}
 	int waited_ms = 0, fresh = 0, lsd_up = 0;
-	for (int i = 0; i < 80; i++) {
+	for (int i = 0; i < 25; i++) {
 		lsd_up = proc_action("lsd", 0);
 		NSMutableSet *ks = [NSMutableSet set];
 		lsd_keys(ks);
 		for (NSString *dir in ks) {
-			struct stat dst;
-			if (stat([dir fileSystemRepresentation], &dst) == 0 &&
-			    (mark_t == 0 || dst.st_mtime >= mark_t)) {
+			if (!lsd_container_has_csstore(dir)) {
 				fresh = 1;
 				break;
 			}
@@ -1697,7 +1706,7 @@ static int run_fast_boot_after_restore(void)
 		usleep(200000);
 		waited_ms += 200;
 	}
-	snprintf(m, sizeof(m), "stage525 fast: wait fresh lsd container fresh=%d lsd_up=%d waited=%dms",
+	snprintf(m, sizeof(m), "stage525 fast: wait fresh empty lsd container fresh=%d lsd_up=%d waited=%dms",
 		fresh, lsd_up, waited_ms);
 	stage(91, m);
 	if (!fresh) {
