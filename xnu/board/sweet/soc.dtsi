@@ -1,0 +1,19 @@
+/dts-v1/;
+
+/* SM8150 (sweet / vivo NEX 3) SoC-level blocks used by board drivers. */
+/ {
+	name = "sm8150";
+	description = "Qualcomm SM8150";
+
+	tlmm {
+		north = <0x03900000>;
+		south = <0x03d00000>;
+		gpio-stride = <0x1000>;
+	};
+
+	spmi {
+		core = <0x0c440000>;
+		cnfg = <0x0c40a000>;
+		observer = <0x0e600000>;
+	};
+};

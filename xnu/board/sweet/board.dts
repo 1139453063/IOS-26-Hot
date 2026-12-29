@@ -1,0 +1,40 @@
+/dts-v1/;
+
+/* vivo NEX 3 4G (V1923A, sweet, SM8150) board data for the board drivers. */
+/ {
+	name = "sweet-nex3";
+	description = "vivo NEX 3 4G (V1923A)";
+	soc = "sm8150";
+	features = "input-y761", "input-nex3-keys";
+
+	input {
+		touch-i2c-addr = <0x48>;
+		touch-reset = <54>;
+		touch-sda = <55>;
+		touch-scl = <56>;
+		touch-irq = <122>;
+		key-voldown = <96>;
+
+		touch-rail-core = "ldoa14";
+		touch-rail-core-mv = <1800>;
+		touch-rail-avdd = "ldoa17";
+		touch-rail-avdd-mv = <2856>;
+
+		touch-half-us = <3>;
+		touch-reset-low-us = <5000>;
+		touch-boot-us = <100000>;
+		touch-settle-us = <2000>;
+		touch-ping-swap-us = <5000>;
+		touch-ping-retry-us = <10000>;
+		touch-poll-ms = <8>;
+		touch-max-x = <1079>;
+		touch-max-y = <2255>;
+
+		key-power-ppid = <0x008>;
+		key-gpio-ppid = <0x0c5>;
+		key-pon-reg = <0x810>;
+		key-gpio1-reg = <0xc010>;
+		key-gpio6-reg = <0xc510>;
+		key-poll-ms = <15>;
+	};
+};
