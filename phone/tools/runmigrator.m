@@ -377,8 +377,15 @@ static BOOL write_migration_success_plist(void)
 			@"SyntheticDidUpgrade": @NO, @"buildVersion": @"24C101" },
 		@"LastSystemVersion": @"24C101"
 	};
-	return write_plist_file(mig,
-	    @"/private/var/mobile/Library/Preferences/com.apple.migration.plist");
+	NSString *path = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist";
+	BOOL ok = write_plist_file(mig, path);
+	if (ok) {
+		/* Match the restored file's ownership so cfprefsd does not reject it as
+		 * a foreign preference file while it is still in the ramfs. */
+		chown([path fileSystemRepresentation], 501, 501);
+		chmod([path fileSystemRepresentation], 0644);
+	}
+	return ok;
 }
 
 static BOOL write_plist_file(NSDictionary *d, NSString *path)
