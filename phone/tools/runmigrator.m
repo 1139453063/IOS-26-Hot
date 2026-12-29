@@ -1634,14 +1634,35 @@ static void bench_run(void)
 
 static int run_prepfix(void)
 {
+	char sm[256];
+	/* stage521: restore the persisted /private/var FIRST, before bench or
+	 * directory setup.  backboardd's BKMigrator checks com.apple.migration.plist
+	 * at ~43.6s (before the old post-bench load finished), so an empty ramfs
+	 * made it launch the 427s DataMigration progress screen every boot. */
+	mkdir_p("/private/var/local/bin", 0755);
+	mkdir_p("/private/var/mobile/Library/Caches", 0755);
+	write_var_store_bin();
+	/* selftest verified on stage498; do not run it on every boot (it writes slot0 raw) */
+	run_var_store("show", NULL, 15, 0, NULL);
+	run_var_store("load", NULL, 1200, 0, NULL);
+	/* load() exits 0 both when it restored a slot and when no store
+	 * exists, so judge by what actually arrived in the ramfs. */
+	int vs_loaded = (existing_bundle_containers().count > 0) ? 1 : 0;
+	/* Release libhot_sysfix's BKMigrator worker as soon as /private/var is back. */
+	int gate = open("/private/var/local/varstore-restored", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	if (gate >= 0) { (void)write(gate, "1\n", 2); close(gate); }
+	snprintf(sm, sizeof(sm), "stage494: var_store load -> restored=%d bundle_containers=%lu",
+		vs_loaded, (unsigned long)existing_bundle_containers().count);
+	stage(129, sm);
+
 	ensure_staged_dir_real();
 	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix3.done";
-	if (access(done, F_OK) == 0) {
+	if (!vs_loaded && access(done, F_OK) == 0) {
 		stage(0, "prepfix3 already done (staged dir ensured)");
 		return 0;
 	}
 	stage(100, "prepfix3 start (iDroid data prep, /Applications kept as system apps)");
-	bench_run();
+	if (getenv("SWEET_BENCH")) bench_run();
 	static const char *dirs[] = {
 		"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
 		"containers/Data/InternalDaemon", "containers/Bundle/Application",
@@ -1657,20 +1678,6 @@ static int run_prepfix(void)
 	}
 	chmod("/private/var/tmp", 01777);
 	chmod("/private/var/keybags", 0700);
-
-	/* stage494: first try restoring the persisted /private/var archive
-	 * (ios-hyper var_store in raw flash at 16 GiB) before staging apps. */
-	char sm[256];
-	write_var_store_bin();
-	/* selftest verified on stage498; do not run it on every boot (it writes slot0 raw) */
-	run_var_store("show", NULL, 15, 0, NULL);
-	run_var_store("load", NULL, 1200, 0, NULL);
-	/* load() exits 0 both when it restored a slot and when no store
-	 * exists, so judge by what actually arrived in the ramfs. */
-	int vs_loaded = (existing_bundle_containers().count > 0) ? 1 : 0;
-	snprintf(sm, sizeof(sm), "stage494: var_store load -> restored=%d bundle_containers=%lu",
-		vs_loaded, (unsigned long)existing_bundle_containers().count);
-	stage(129, sm);
 
 	/* stage493: stage the 52 real iOS 27 system apps hidden behind the
 	 * /private/var ramfs into iDroid-style bundle containers. */

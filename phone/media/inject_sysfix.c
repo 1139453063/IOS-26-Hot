@@ -897,8 +897,67 @@ sb_start_ringer_unmute(void)
 
 static IMP orig_get_backlight_calib;
 static IMP orig_bb_button_init;
+static IMP orig_bb_migrator_migrate;
 static bool bb_cb_hooked;
 static bool bb_ringer_hooked;
+static bool bb_migrator_hooked;
+
+static void
+bb26_migrator_worker(__unused void *arg)
+{
+	Class cls = objc_getClass("BKMigrator");
+	id obj;
+	SEL alloc_sel = sel_registerName("alloc");
+	SEL init_sel = sel_registerName("init");
+	SEL migrate_sel = sel_registerName("migrateIfNecessary");
+	SEL release_sel = sel_registerName("release");
+
+	if (cls == NULL || orig_bb_migrator_migrate == NULL) {
+		say("hot: BKMigrator worker: missing class or original IMP\n");
+		return;
+	}
+	/* stage521: runmigrator restores /private/var (including
+	 * com.apple.migration.plist with LastSystemVersion=24C101) from
+	 * var_store early in boot.  Let BKMigrator look only after that restore
+	 * finishes, otherwise it sees an empty ramfs and starts a full 427s
+	 * DataMigration (Apple logo + progress bar) on every boot. */
+	{
+		static const char gate[] = "/private/var/local/varstore-restored";
+		int waited_ms = 0;
+		while (access(gate, F_OK) != 0 && waited_ms < 60000) {
+			usleep(100000);
+			waited_ms += 100;
+		}
+		if (waited_ms > 0) {
+			say("hot: BKMigrator worker: varstore gate waited %d ms (ready=%d)\n",
+			    waited_ms, access(gate, F_OK) == 0 ? 1 : 0);
+		}
+	}
+	obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, alloc_sel);
+	if (obj != NULL) {
+		obj = ((id (*)(id, SEL))objc_msgSend)(obj, init_sel);
+	}
+	if (obj != NULL) {
+		say("hot: BKMigrator worker: migrateIfNecessary running off dataMigrationQueue\n");
+		((void (*)(id, SEL))orig_bb_migrator_migrate)(obj, migrate_sel);
+		say("hot: BKMigrator worker: migrateIfNecessary returned\n");
+		((void (*)(id, SEL))objc_msgSend)(obj, release_sel);
+	}
+}
+
+static void
+bb26_migrate_if_necessary(__unused id self, __unused SEL selector)
+{
+	/* The stock call blocks dataMigrationQueue in DMPerformMigrationIfNeeded()
+	 * on a synchronous datamigrator XPC reply that never arrives while the
+	 * launchd job is not spawned.  DataMigrationQueue also services SpringBoard's
+	 * data-migration check-in, so the whole UI boot stalls forever.  Offload the
+	 * actual migration work to a worker queue and return immediately so the
+	 * queue can process check-in, bootstrap system shells, and reach SpringBoard. */
+	say("hot: BKMigrator migrateIfNecessary -> async worker (unblock dataMigrationQueue)\n");
+	dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+	    NULL, bb26_migrator_worker);
+}
 
 static BOOL
 bb26_get_backlight_calib(id self, SEL selector, float *out)
@@ -973,6 +1032,15 @@ bb_image_added(__unused const struct mach_header *header, __unused intptr_t slid
 			orig_get_backlight_calib = method_setImplementation(method,
 			    (IMP)bb26_get_backlight_calib);
 			say("hot: backboardd: -[CBBacklightNode getBacklightCalibration:] -> 625-nit fallback\n");
+		}
+	}
+	if (!bb_migrator_hooked && (cls = objc_getClass("BKMigrator")) != NULL) {
+		bb_migrator_hooked = true;
+		method = class_getInstanceMethod(cls, sel_registerName("migrateIfNecessary"));
+		if (method != NULL) {
+			orig_bb_migrator_migrate = method_setImplementation(method,
+			    (IMP)bb26_migrate_if_necessary);
+			say("hot: backboardd: -[BKMigrator migrateIfNecessary] -> async offload\n");
 		}
 	}
 }
@@ -1489,12 +1557,9 @@ hot_sysfix_init(void)
 		 * plain 8-bit BGRA swapchain and full 60 Hz gpu_direct compositing.
 		 */
 		(void)setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
-		CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"),
-		    kCFBooleanFalse, kCFPreferencesCurrentApplication);
-		CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"),
-		    kCFBooleanFalse, kCFPreferencesCurrentApplication);
-		CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"),
-		    kCFBooleanFalse, kCFPreferencesCurrentApplication);
+		/* Avoid CFPreferences/os_log before backboardd registers HID services:
+		   logd waits on IOHID while backboardd would wait on logd in firehose
+		   (deadlock, backboardd stuck in firehose_send_register). */
 		if (darwin_major() >= 25) {
 			_dyld_register_func_for_add_image(bb_image_added);
 			bb_image_added(NULL, 0);
