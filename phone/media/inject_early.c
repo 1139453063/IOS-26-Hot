@@ -132,6 +132,82 @@ write_text_file(const char *path, const char *s, mode_t mode, uid_t uid, gid_t g
 	return write_whole_file(path, (const unsigned char *)s, strlen(s), mode, uid, gid);
 }
 
+/* stage524: the var_store archive comes from an older boot and contains old
+ * copies of /private/var/local/lib/librootfix9.dylib (and the other injected
+ * dylibs), so loading it overwrites the fresh binaries the kernel extracted
+ * from the boot image a moment earlier.  Keep the fresh copies in memory
+ * across `var_store load` and put them back before launchd starts daemons. */
+struct saved_blob {
+	const char *path;
+	unsigned char *data;
+	size_t len;
+	mode_t mode;
+};
+
+static void
+saved_blob_save(struct saved_blob *b)
+{
+	struct stat st;
+	unsigned char *buf = NULL;
+	size_t off = 0;
+	int fd = open(b->path, O_RDONLY);
+
+	b->data = NULL;
+	b->len = 0;
+	b->mode = 0755;
+	if (fd < 0) {
+		elog("sweet-early: preserve %s: open failed errno=%d\n", b->path, errno);
+		return;
+	}
+	if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+		elog("sweet-early: preserve %s: bad size %lld errno=%d\n", b->path,
+		    (long long)st.st_size, errno);
+		(void)close(fd);
+		return;
+	}
+	buf = malloc((size_t)st.st_size);
+	if (buf == NULL) {
+		elog("sweet-early: preserve %s: malloc failed\n", b->path);
+		(void)close(fd);
+		return;
+	}
+	while (off < (size_t)st.st_size) {
+		ssize_t n = read(fd, buf + off, (size_t)st.st_size - off);
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			break;
+		}
+		off += (size_t)n;
+	}
+	(void)close(fd);
+	if (off != (size_t)st.st_size) {
+		elog("sweet-early: preserve %s: short read %zu/%lld\n", b->path, off,
+		    (long long)st.st_size);
+		free(buf);
+		return;
+	}
+	b->data = buf;
+	b->len = off;
+	b->mode = st.st_mode & 0777;
+	elog("sweet-early: preserved %s (%zu bytes)\n", b->path, b->len);
+}
+
+static int
+saved_blob_restore(const struct saved_blob *b)
+{
+	if (b->data == NULL || b->len == 0) {
+		return -1;
+	}
+	if (write_whole_file(b->path, b->data, b->len, b->mode, 0, 0) != 0) {
+		elog("sweet-early: restore %s FAILED errno=%d\n", b->path, errno);
+		return -1;
+	}
+	elog("sweet-early: restored fresh %s (%zu bytes)\n", b->path, b->len);
+	return 0;
+}
+
 static void
 write_early_markers(void)
 {
@@ -268,18 +344,41 @@ hot_early_init(void)
 	 * ios-hyper bakes into its Data skeleton). */
 	write_early_markers();
 
-	if (write_whole_file("/private/var/local/bin/var_store", var_store_blob,
-	    var_store_blob_len, 0755, 0, 0) != 0) {
-		elog("sweet-early: writing var_store binary FAILED errno=%d\n", errno);
-	} else {
-		elog("sweet-early: wrote var_store (%u bytes), loading /private/var...\n",
-		    var_store_blob_len);
-		if (run_var_store_load() == 0) {
-			(void)write_text_file("/private/var/local/varstore-restored-by-init",
-			    "1\n", 0644, 0, 0);
+	/* stage524: preserve the freshly extracted injected binaries before the
+	 * old var_store snapshot overwrites them with its copies. */
+	{
+		static const char *const keep_paths[] = {
+			"/private/var/local/lib/librootfix9.dylib",
+			"/private/var/local/lib/libhot_sysfix.dylib",
+			"/private/var/local/lib/liblogdhid.dylib",
+			"/private/var/local/lib/libhot_early.dylib",
+			"/private/var/local/bin/runmigrator",
+		};
+		struct saved_blob keep_blobs[sizeof(keep_paths) / sizeof(keep_paths[0])];
+		size_t nkeep = sizeof(keep_paths) / sizeof(keep_paths[0]);
+		for (size_t i = 0; i < nkeep; i++) {
+			keep_blobs[i].path = keep_paths[i];
+			saved_blob_save(&keep_blobs[i]);
+		}
+		if (write_whole_file("/private/var/local/bin/var_store", var_store_blob,
+		    var_store_blob_len, 0755, 0, 0) != 0) {
+			elog("sweet-early: writing var_store binary FAILED errno=%d\n", errno);
 		} else {
-			(void)write_text_file("/private/var/local/varstore-restored-by-init",
-			    "0\n", 0644, 0, 0);
+			elog("sweet-early: wrote var_store (%u bytes), loading /private/var...\n",
+			    var_store_blob_len);
+			if (run_var_store_load() == 0) {
+				(void)write_text_file("/private/var/local/varstore-restored-by-init",
+				    "1\n", 0644, 0, 0);
+			} else {
+				(void)write_text_file("/private/var/local/varstore-restored-by-init",
+				    "0\n", 0644, 0, 0);
+			}
+			/* Put the boot image's fresh dylibs back on top of the archive's
+			 * old copies before launchd starts the migrator job. */
+			for (size_t i = 0; i < nkeep; i++) {
+				(void)saved_blob_restore(&keep_blobs[i]);
+				free(keep_blobs[i].data);
+			}
 		}
 	}
 	/* Ensure the markers are final even if the store carried an older copy. */

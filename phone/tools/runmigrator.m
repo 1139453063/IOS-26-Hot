@@ -1229,10 +1229,11 @@ static void dump_ls_store(void)
 static int lsfix_main(void)
 {
 	@autoreleasepool {
-		lslog("start pid=%d\n", (int)getpid());
-		/* lsd is started by launchd around uptime 132s; give it a moment
-		 * after our prepfix finishes (stage 120 ~ uptime 125s). */
-		sleep(12);
+		int fast = getenv("SWEET_LSFIX_FAST") != NULL;
+		lslog("start pid=%d fast=%d\n", (int)getpid(), fast);
+		/* lsd is started by launchd around uptime 57-132s; give it a moment
+		 * after we kill it.  Fast boot only needs the respawned lsd. */
+		sleep(fast ? 4 : 12);
 		void *mcs = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW | RTLD_GLOBAL);
 		lslog("dlopen MobileCoreServices=%p err=%s\n", mcs, mcs ? "ok" : (dlerror() ?: "?"));
 		Class wscls = NSClassFromString(@"LSApplicationWorkspace");
@@ -1274,7 +1275,11 @@ static int lsfix_main(void)
 			int n = proc_action("SpringBoard", 1);
 			lslog("killed SpringBoard n=%d\n", n);
 		}
-		dump_ls_store();
+		if (fast) {
+			lslog("fast: skip lsstore dump\n");
+		} else {
+			dump_ls_store();
+		}
 		lslog("done\n");
 		return sb ? 0 : 2;
 	}
@@ -1656,6 +1661,65 @@ static void bench_run(void)
 	fflush(stderr);
 }
 
+static int run_fast_boot_after_restore(void)
+{
+	char m[192];
+
+	stage(90, "stage524: early-restored fast boot (skip prepfix3; no foreground var_store save)");
+	/* lsd is already running by the time this job starts (~64s).  Give its
+	 * fresh InternalDaemon container a moment to exist, then seed the latest
+	 * restored csstore into every lsd container (the historical ones and the
+	 * new one) before restarting only lsd.  SpringBoard is left alone here;
+	 * lsfix will restart it once after lsd serves the adopted database. */
+	for (int i = 0; i < 20; i++) {
+		NSMutableSet *ks = [NSMutableSet set];
+		lsd_keys(ks);
+		if (ks.count > 0 && proc_action("lsd", 0) > 0) {
+			break;
+		}
+		usleep(200000);
+	}
+	usleep(500000);
+	{
+		NSMutableSet *ks = [NSMutableSet set];
+		lsd_keys(ks);
+		lsd_dump(@"fast-pre");
+	}
+	adopt_ls_csstore(nil);
+
+	int kl = proc_action("lsd", 1);
+	snprintf(m, sizeof(m), "fastboot killed lsd=%d (SpringBoard waits for lsfix)", kl);
+	stage(107, m);
+	usleep(300000);
+
+	setenv("SWEET_LSFIX_FAST", "1", 1);
+	const char *selfpath = "/private/var/local/lib/librootfix9.dylib";
+	char *lsargv[4] = { (char *)selfpath, (char *)"--child", (char *)"lsfix", NULL };
+	pid_t lsp = 0;
+	int lsrc = posix_spawn(&lsp, selfpath, NULL, NULL, lsargv, environ);
+	if (lsrc != 0) {
+		char lm[64];
+		snprintf(lm, sizeof(lm), "fast lsfix posix_spawn failed rc=%d", lsrc);
+		stage(121, lm);
+		return 0;
+	}
+	stage(121, "fast lsfix child spawned; waiting");
+	int lst = 0;
+	for (;;) {
+		pid_t w = waitpid(lsp, &lst, 0);
+		if (w == lsp || (w < 0 && errno != EINTR)) break;
+	}
+	int ls_ok = WIFEXITED(lst) && WEXITSTATUS(lst) == 0;
+	snprintf(m, sizeof(m), "fast lsfix child finished ok=%d status=0x%x", ls_ok, lst);
+	stage(122, m);
+	if (ls_ok) {
+		stage(123, "fastboot: skip foreground var_store save (watcher only)");
+		run_var_store("watch", "600", 0, 1, NULL);
+		stage(125, "var_store watcher spawned (every 600s)");
+	}
+	return 0;
+}
+
 static int run_prepfix(void)
 {
 	char sm[256];
@@ -1711,6 +1775,9 @@ static int run_prepfix(void)
 
 	ensure_staged_dir_real();
 	const char *done = "/private/var/mobile/Library/Caches/sweet-prepfix3.done";
+	if (init_restored && vs_loaded && access(done, F_OK) == 0) {
+		return run_fast_boot_after_restore();
+	}
 	if (!vs_loaded && access(done, F_OK) == 0) {
 		stage(0, "prepfix3 already done (staged dir ensured)");
 		return 0;
