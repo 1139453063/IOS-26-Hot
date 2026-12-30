@@ -48,6 +48,7 @@
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <netinet/in.h>
@@ -2002,30 +2003,26 @@ cdp_image_added(__unused const struct mach_header *header, __unused intptr_t sli
 	}
 }
 
-/* ---- In-process fallback: hot ldapur in libswiftCore/libc++ -> ldur ----
- * The launchd early dylib patches the on-disk 27.3.1 dyld cache; if /System is
- * not writable, backboardd/SpringBoard still get a private-page patch here so
- * their Swift/C++ refcount and metadata hot loops stop trapping into sleh.
+/* ---- In-process LRCPC2 fix: every ldapur* in executable sections -> ldur* ----
+ * iOS 27.3.1 system Swift/C++ code uses ARMv8.4 LDAPUR (RCpc acquire) which
+ * SM8150 (ARMv8.2) traps into sleh; a single Swift protocol witness lookup
+ * (_getWitnessTable) executes several of them per call.  The launchd early
+ * dylib tries to patch the on-disk dyld cache but /System is EROFS, so this
+ * process-local pass rewrites every ldapur* instruction in loaded executable
+ * section(s) to the matching ldur* encoding (XOR 0x21000000 keeps Rn/Rt/imm)
+ * for our injected processes (backboardd, SpringBoard, ...).  This removes
+ * all Swift/C++ LRCPC2 traps in those processes, not just a fixed hot list.
  */
-struct lr_inproc_patch {
-	uint32_t off;
-	uint32_t oldw;
-	uint32_t neww;
-};
-static const struct lr_inproc_patch k_lr_swift[] = {
-	{ 0x3a48,  0xd9428014, 0xf8428014 },
-	{ 0x3ef8,  0xd9408328, 0xf8408328 },
-	{ 0x3efc,  0xd941033b, 0xf841033b },
-	{ 0x3f00,  0x9940433c, 0xb840433c },
-	{ 0x3f04,  0xd9408329, 0xf8408329 },
-	{ 0x60d0,  0xd9404109, 0xf8404109 },
-	{ 0x60d4,  0xd940c114, 0xf840c114 },
-	{ 0x60dc,  0xd940410a, 0xf840410a },
-	{ 0xde3d0, 0xd9418008, 0xf8418008 },
-};
-static const struct lr_inproc_patch k_lr_libcxx[] = {
-	{ 0x22a0,  0xd9410008, 0xf8410008 },
-};
+static bool
+lr_is_ldapur(uint32_t w)
+{
+	uint32_t hi = w & 0xFFC00000u;
+
+	/* ldapur (64/32), ldapursw, ldapurh/sh, ldapurb/sb */
+	return hi == 0xD9400000u || hi == 0x99400000u || hi == 0x99800000u ||
+	    hi == 0x59400000u || hi == 0x59C00000u ||
+	    hi == 0x19400000u || hi == 0x19C00000u;
+}
 
 static void
 lr_flush_icache(void *p, size_t len)
@@ -2047,17 +2044,19 @@ lr_flush_icache(void *p, size_t len)
 static void
 lr_inproc_patch_image(const struct mach_header *mh, intptr_t slide)
 {
-	const struct lr_inproc_patch *tab = NULL;
-	size_t n = 0, i;
+	const struct mach_header_64 *mh64;
+	const struct load_command *lc;
+	uint64_t header_vmaddr = 0;
+	bool have_text = false;
+	long ps = sysconf(_SC_PAGESIZE);
+	unsigned patched = 0, failed = 0, sections = 0;
 	const char *name = NULL;
 	uint32_t icount;
-	long ps = sysconf(_SC_PAGESIZE);
-	unsigned patched = 0, failed = 0;
 
-	(void)slide;
-	if (mh == NULL) {
+	if (mh == NULL || mh->magic != MH_MAGIC_64) {
 		return;
 	}
+	mh64 = (const struct mach_header_64 *)mh;
 	icount = _dyld_image_count();
 	for (uint32_t k = 0; k < icount; k++) {
 		if (_dyld_get_image_header(k) == mh) {
@@ -2066,59 +2065,94 @@ lr_inproc_patch_image(const struct mach_header *mh, intptr_t slide)
 		}
 	}
 	if (name == NULL) {
-		return;
-	}
-	if (strstr(name, "libswiftCore.dylib") != NULL) {
-		tab = k_lr_swift;
-		n = sizeof(k_lr_swift) / sizeof(k_lr_swift[0]);
-	} else if (strstr(name, "libc++.1.dylib") != NULL) {
-		tab = k_lr_libcxx;
-		n = sizeof(k_lr_libcxx) / sizeof(k_lr_libcxx[0]);
-	}
-	if (tab == NULL) {
-		return;
+		name = "<unnamed>";
 	}
 	if (ps <= 0) {
 		ps = 16384;
 	}
-	for (i = 0; i < n; i++) {
-		uintptr_t a = (uintptr_t)mh + tab[i].off;
-		volatile uint32_t *wp = (volatile uint32_t *)a;
-		uint32_t cur = *wp;
-		vm_address_t page = (vm_address_t)a & ~((vm_address_t)ps - 1);
-		kern_return_t kr;
-
-		if (cur == tab[i].neww) {
-			patched++;
-			continue;
+	/* The mach_header sits at the start of the __TEXT segment. */
+	lc = (const struct load_command *)((const uint8_t *)mh + sizeof(*mh64));
+	for (uint32_t c = 0; c < mh64->ncmds; c++) {
+		if (lc->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const void *)lc;
+			if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+				header_vmaddr = seg->vmaddr;
+				have_text = true;
+				break;
+			}
 		}
-		if (cur != tab[i].oldw) {
-			auth_logf("lrcpc inproc %s+%#x mismatch got=%#x want=%#x",
-			    name, tab[i].off, cur, tab[i].oldw);
-			failed++;
-			continue;
+		if (lc->cmdsize == 0) {
+			break;
 		}
-		kr = vm_protect(mach_task_self(), page, (vm_size_t)ps, FALSE,
-		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
-		if (kr != KERN_SUCCESS) {
-			auth_logf("lrcpc inproc %s+%#x vm_protect RWX failed kr=%d",
-			    name, tab[i].off, (int)kr);
-			failed++;
-			continue;
-		}
-		*wp = tab[i].neww;
-		lr_flush_icache((void *)a, 4);
-		kr = vm_protect(mach_task_self(), page, (vm_size_t)ps, FALSE,
-		    VM_PROT_READ | VM_PROT_EXECUTE);
-		if (kr != KERN_SUCCESS) {
-			auth_logf("lrcpc inproc %s+%#x vm_protect RX restore failed kr=%d",
-			    name, tab[i].off, (int)kr);
-			failed++;
-			continue;
-		}
-		patched++;
+		lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
 	}
-	auth_logf("lrcpc inproc %s: patched=%u failed=%u", name, patched, failed);
+	if (!have_text) {
+		return;
+	}
+	lc = (const struct load_command *)((const uint8_t *)mh + sizeof(*mh64));
+	for (uint32_t c = 0; c < mh64->ncmds; c++) {
+		if (lc->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const void *)lc;
+			const struct section_64 *sects = (const void *)(seg + 1);
+			for (uint32_t s = 0; s < seg->nsects; s++) {
+				const struct section_64 *sec = &sects[s];
+				if ((sec->flags & (S_ATTR_PURE_INSTRUCTIONS |
+				    S_ATTR_SOME_INSTRUCTIONS)) == 0 || sec->size < 4) {
+					continue;
+				}
+				if (sec->addr < header_vmaddr) {
+					continue;
+				}
+				uintptr_t base = (uintptr_t)mh + (uintptr_t)(sec->addr - header_vmaddr);
+				size_t nins = (size_t)sec->size / 4;
+				volatile uint32_t *wp = (volatile uint32_t *)base;
+				unsigned hits = 0;
+				for (size_t i = 0; i < nins; i++) {
+					if (lr_is_ldapur(wp[i])) {
+						hits++;
+					}
+				}
+				if (hits == 0) {
+					continue;
+				}
+				sections++;
+				vm_address_t pstart = (vm_address_t)base & ~((vm_address_t)ps - 1);
+				vm_address_t pend = ((vm_address_t)base + (vm_size_t)sec->size + ps - 1) & ~((vm_address_t)ps - 1);
+				kern_return_t kr = vm_protect(mach_task_self(), pstart,
+				    pend - pstart, FALSE,
+				    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+				if (kr != KERN_SUCCESS) {
+					auth_logf("lrcpc scan %s sect=%.16s+%#llx vm_protect RWX failed kr=%d",
+					    name, sec->sectname, (unsigned long long)sec->addr, (int)kr);
+					failed += hits;
+					continue;
+				}
+				for (size_t i = 0; i < nins; i++) {
+					uint32_t cur = wp[i];
+					if (lr_is_ldapur(cur)) {
+						wp[i] = cur ^ 0x21000000u;
+						patched++;
+					}
+				}
+				lr_flush_icache((void *)base, (size_t)sec->size);
+				kr = vm_protect(mach_task_self(), pstart, pend - pstart, FALSE,
+				    VM_PROT_READ | VM_PROT_EXECUTE);
+				if (kr != KERN_SUCCESS) {
+					auth_logf("lrcpc scan %s sect=%.16s+%#llx vm_protect RX restore failed kr=%d",
+					    name, sec->sectname, (unsigned long long)sec->addr, (int)kr);
+					failed += hits;
+				}
+			}
+		}
+		if (lc->cmdsize == 0) {
+			break;
+		}
+		lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+	}
+	if (patched != 0 || failed != 0) {
+		auth_logf("lrcpc scan %s: patched=%u failed=%u sections=%u",
+		    name, patched, failed, sections);
+	}
 }
 
 static void
