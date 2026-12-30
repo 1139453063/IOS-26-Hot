@@ -47,7 +47,8 @@ sub(f,
     "#include <sys/proc.h>\n",
     "#include <sys/proc.h>\n"
     "#include <sys/sysctl.h>\n"
-    "#include <libkern/c++/OSCollectionIterator.h>\n")
+    "#include <libkern/c++/OSCollectionIterator.h>\n"
+    "static int sweet_bl_set_power(int power);\n")
 
 # 2) hw.backlight controller just before AppleARMBacklight (after 0246's sweet_bl_hw_enabled)
 anchor = "\nclass AppleARMBacklight : public IOService {"
