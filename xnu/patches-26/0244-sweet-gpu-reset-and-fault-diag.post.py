@@ -100,8 +100,13 @@ rep(
     "bsd/dev/sweet_a6xx.c",
     "\tg->wptr = 0;\n"
     "\twr32(GREG(CP_SQE_CNTL), 1);\n",
-    "\tg->wptr = 0;\n"
-    "\twr32(GREG(CP_RB_WPTR), 0);\n"
+    "\t{\n"
+    "\t\t/* Keep the ring aligned with CP's RPTR after a reset: a stale RPTR from before the\n"
+    "\t\t * hang otherwise makes the first ME_INIT look already consumed. */\n"
+    "\t\tuint32_t rp = resume ? (rd32(GREG(CP_RB_RPTR)) % A6_RING_DW) : 0;\n"
+    "\t\tg->wptr = rp;\n"
+    "\t\twr32(GREG(CP_RB_WPTR), rp);\n"
+    "\t}\n"
     "\twr32(GREG(CP_SQE_CNTL), 1);\n",
 )
 rep(
