@@ -159,7 +159,7 @@ saved_blob_save(struct saved_blob *b)
 		elog("sweet-early: preserve %s: open failed errno=%d\n", b->path, errno);
 		return;
 	}
-	if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+	if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 32 * 1024 * 1024) {
 		elog("sweet-early: preserve %s: bad size %lld errno=%d\n", b->path,
 		    (long long)st.st_size, errno);
 		(void)close(fd);
@@ -361,6 +361,12 @@ hot_early_init(void)
 			"/private/var/local/lib/liblogdhid.dylib",
 			"/private/var/local/lib/libhot_early.dylib",
 			"/private/var/local/bin/runmigrator",
+			/* stage542: the overlay's HotMetal2 bundle must win over the old
+			 * var_store archive, otherwise ArcturusEngine updates never load. */
+			"/private/var/local/HotMetal2.bundle/Info.plist",
+			"/private/var/local/HotMetal2.bundle/Info.plist.turnip",
+			"/private/var/local/HotMetal2.bundle/libvulkan_freedreno.dylib",
+			"/private/var/local/HotMetal2.bundle/ArcturusEngine",
 		};
 		struct saved_blob keep_blobs[sizeof(keep_paths) / sizeof(keep_paths[0])];
 		size_t nkeep = sizeof(keep_paths) / sizeof(keep_paths[0]);
