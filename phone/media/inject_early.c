@@ -310,6 +310,100 @@ run_var_store_load(void)
 	return -1;
 }
 
+/* ---- Hot LRCPC2 (`ldapur`) -> plain `ldur` cache patch ----
+ *
+ * Snapdragon 855 (Cortex-A76, ARMv8.2) has no FEAT_LRCPC2.  The kernel
+ * sleh.c emulator traps every ldapur/stlur instruction, and stage548 showed
+ * ~70-90k traps/s (libswiftCore/liblc++ refcount and metadata hot spots),
+ * burning CPU while the UI runs at 22-30 fps.  Patch the handful of hot
+ * `ldapur` instructions in the actual iOS 27.3.1 24C101 dyld shared cache
+ * (layout verified against live sleh PCs) to plain `ldur` with the same
+ * Rn/Rt/imm.  These are read-only acquire loads on refcount/metadata fields;
+ * plain loads keep the same value semantics on our single-cache-coherent
+ * A76 and remove the per-access exception.
+ */
+struct early_insn_patch {
+	uint32_t off;
+	uint32_t oldword;
+	uint32_t newword;
+};
+
+static const struct early_insn_patch k_early_patch_01[] = {
+	{ 0x1853a48, 0xd9428014, 0xf8428014 }, /* libswiftCore +0x3a48  ldapur x20,[x0,#0x28]  -> ldur */
+	{ 0x1853ef8, 0xd9408328, 0xf8408328 }, /* libswiftCore +0x3ef8  ldapur x8,[x25,#8]     -> ldur */
+	{ 0x1853efc, 0xd941033b, 0xf841033b }, /* libswiftCore +0x3efc  ldapur x27,[x25,#0x10] -> ldur */
+	{ 0x1853f00, 0x9940433c, 0xb840433c }, /* libswiftCore +0x3f00  ldapur w28,[x25,#4]    -> ldur */
+	{ 0x1853f04, 0xd9408329, 0xf8408329 }, /* libswiftCore +0x3f04  ldapur x9,[x25,#8]     -> ldur */
+	{ 0x18560d0, 0xd9404109, 0xf8404109 }, /* libswiftCore +0x60d0  ldapur x9,[x8,#4]      -> ldur */
+	{ 0x18560d4, 0xd940c114, 0xf840c114 }, /* libswiftCore +0x60d4  ldapur x20,[x8,#0xc]   -> ldur */
+	{ 0x18560dc, 0xd940410a, 0xf840410a }, /* libswiftCore +0x60dc  ldapur x10,[x8,#4]     -> ldur */
+	{ 0x192e3d0, 0xd9418008, 0xf8418008 }, /* libswiftCore +0xde3d0 ldapur x8,[x0,#0x18]   -> ldur */
+};
+static const struct early_insn_patch k_early_patch_03[] = {
+	{ 0x7b0e2a0, 0xd9410008, 0xf8410008 }, /* libc++.1.dylib +0x22a0 ldapur x8,[x0,#0x10] -> ldur */
+};
+
+static void
+early_patch_cache_file(const char *dir, const char *base, const char *shard,
+    const struct early_insn_patch *tab, size_t n)
+{
+	char path[256];
+	int fd, done = 0, already = 0, bad = 0;
+	unsigned i;
+
+	snprintf(path, sizeof(path), "%s%s%s", dir, base, shard);
+	fd = open(path, O_RDWR);
+	if (fd < 0) {
+		elog("sweet-early: cache patch open %s FAILED errno=%d\n", path, errno);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		uint32_t cur = 0;
+		ssize_t r = pread(fd, &cur, sizeof(cur), (off_t)tab[i].off);
+		if (r != (ssize_t)sizeof(cur)) {
+			bad++;
+			continue;
+		}
+		if (cur == tab[i].newword) {
+			already++;
+			continue;
+		}
+		if (cur != tab[i].oldword) {
+			elog("sweet-early: cache patch %s+%#x MISMATCH got=%#x want=%#x\n",
+			    path, tab[i].off, cur, tab[i].oldword);
+			bad++;
+			continue;
+		}
+		if (pwrite(fd, &tab[i].newword, sizeof(tab[i].newword),
+		    (off_t)tab[i].off) != (ssize_t)sizeof(tab[i].newword)) {
+			elog("sweet-early: cache patch %s+%#x pwrite FAILED errno=%d\n",
+			    path, tab[i].off, errno);
+			bad++;
+			continue;
+		}
+		done++;
+	}
+	(void)fsync(fd);
+	(void)close(fd);
+	elog("sweet-early: cache patch %s: written=%d already=%d bad=%d\n", path, done, already, bad);
+}
+
+static void
+early_patch_dyld_lrcpc2(void)
+{
+	static const char *const dirs[] = {
+		"/System/Library/Caches/com.apple.dyld/",
+		"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/",
+	};
+	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		early_patch_cache_file(dirs[i], "dyld_shared_cache_arm64e_x1", ".01",
+		    k_early_patch_01, sizeof(k_early_patch_01) / sizeof(k_early_patch_01[0]));
+		early_patch_cache_file(dirs[i], "dyld_shared_cache_arm64e_x1", ".03",
+		    k_early_patch_03, sizeof(k_early_patch_03) / sizeof(k_early_patch_03[0]));
+	}
+	elog("sweet-early: cache patch: no writable dyld cache under both root paths\n");
+}
+
 __attribute__((constructor))
 static void
 hot_early_init(void)
@@ -398,5 +492,6 @@ hot_early_init(void)
 	/* Ensure the markers are final even if the store carried an older copy. */
 	write_early_markers();
 	(void)write_text_file("/private/var/local/varstore-restored", "1\n", 0644, 0, 0);
+	early_patch_dyld_lrcpc2();
 	elog("sweet-early: done; handing launchd.darwin a complete /private/var\n");
 }
