@@ -48,6 +48,7 @@
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <netinet/in.h>
 #include <notify.h>
@@ -2001,6 +2002,106 @@ cdp_image_added(__unused const struct mach_header *header, __unused intptr_t sli
 	}
 }
 
+/* ---- In-process fallback: hot ldapur in libswiftCore/libc++ -> ldur ----
+ * The launchd early dylib patches the on-disk 27.3.1 dyld cache; if /System is
+ * not writable, backboardd/SpringBoard still get a private-page patch here so
+ * their Swift/C++ refcount and metadata hot loops stop trapping into sleh.
+ */
+struct lr_inproc_patch {
+	uint32_t off;
+	uint32_t oldw;
+	uint32_t neww;
+};
+static const struct lr_inproc_patch k_lr_swift[] = {
+	{ 0x3a48,  0xd9428014, 0xf8428014 },
+	{ 0x3ef8,  0xd9408328, 0xf8408328 },
+	{ 0x3efc,  0xd941033b, 0xf841033b },
+	{ 0x3f00,  0x9940433c, 0xb840433c },
+	{ 0x3f04,  0xd9408329, 0xf8408329 },
+	{ 0x60d0,  0xd9404109, 0xf8404109 },
+	{ 0x60d4,  0xd940c114, 0xf840c114 },
+	{ 0x60dc,  0xd940410a, 0xf840410a },
+	{ 0xde3d0, 0xd9418008, 0xf8418008 },
+};
+static const struct lr_inproc_patch k_lr_libcxx[] = {
+	{ 0x22a0,  0xd9410008, 0xf8410008 },
+};
+
+static void
+lr_inproc_patch_image(const struct mach_header *mh, intptr_t slide)
+{
+	const struct lr_inproc_patch *tab = NULL;
+	size_t n = 0, i;
+	const char *name = NULL;
+	uint32_t icount;
+	long ps = sysconf(_SC_PAGESIZE);
+	unsigned patched = 0, failed = 0;
+
+	(void)slide;
+	if (mh == NULL) {
+		return;
+	}
+	icount = _dyld_image_count();
+	for (uint32_t k = 0; k < icount; k++) {
+		if (_dyld_get_image_header(k) == mh) {
+			name = _dyld_get_image_name(k);
+			break;
+		}
+	}
+	if (name == NULL) {
+		return;
+	}
+	if (strstr(name, "libswiftCore.dylib") != NULL) {
+		tab = k_lr_swift;
+		n = sizeof(k_lr_swift) / sizeof(k_lr_swift[0]);
+	} else if (strstr(name, "libc++.1.dylib") != NULL) {
+		tab = k_lr_libcxx;
+		n = sizeof(k_lr_libcxx) / sizeof(k_lr_libcxx[0]);
+	}
+	if (tab == NULL) {
+		return;
+	}
+	if (ps <= 0) {
+		ps = 16384;
+	}
+	for (i = 0; i < n; i++) {
+		uintptr_t a = (uintptr_t)mh + tab[i].off;
+		volatile uint32_t *wp = (volatile uint32_t *)a;
+		uint32_t cur = *wp;
+		vm_address_t page = (vm_address_t)a & ~((vm_address_t)ps - 1);
+		kern_return_t kr;
+
+		if (cur == tab[i].neww) {
+			patched++;
+			continue;
+		}
+		if (cur != tab[i].oldw) {
+			auth_logf("lrcpc inproc %s+%#x mismatch got=%#x want=%#x",
+			    name, tab[i].off, cur, tab[i].oldw);
+			failed++;
+			continue;
+		}
+		kr = vm_protect(mach_task_self(), page, (vm_size_t)ps, FALSE,
+		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+		if (kr != KERN_SUCCESS) {
+			auth_logf("lrcpc inproc %s+%#x vm_protect failed kr=%d",
+			    name, tab[i].off, (int)kr);
+			failed++;
+			continue;
+		}
+		*wp = tab[i].neww;
+		__builtin___clear_cache((char *)a, (char *)(a + 4));
+		patched++;
+	}
+	auth_logf("lrcpc inproc %s: patched=%u failed=%u", name, patched, failed);
+}
+
+static void
+lr_inproc_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	lr_inproc_patch_image(mh, slide);
+}
+
 __attribute__((constructor))
 static void
 hot_sysfix_init(void)
@@ -2015,6 +2116,7 @@ hot_sysfix_init(void)
 		_dyld_register_func_for_add_image(cm_image_added);
 		cm_image_added(NULL, 0);
 	} else if (strcmp(name, "backboardd") == 0) {
+		_dyld_register_func_for_add_image(lr_inproc_image_added);
 		/*
 		 * Disable 10-bit deep framebuffer (b3a8) and Apple framebuffer
 		 * compression BEFORE backboardd's main() opens IOMFB / QuartzCore
@@ -2030,6 +2132,7 @@ hot_sysfix_init(void)
 			bb_image_added(NULL, 0);
 		}
 	} else if (strcmp(name, "SpringBoard") == 0) {
+		_dyld_register_func_for_add_image(lr_inproc_image_added);
 		_dyld_register_func_for_add_image(sb_image_added);
 		sb_image_added(NULL, 0);
 		sb_start_ringer_unmute();
