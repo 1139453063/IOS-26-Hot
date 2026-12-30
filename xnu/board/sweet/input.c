@@ -147,7 +147,7 @@ nx_keys_thread(void *arg, wait_result_t result)
 	uint16_t apon = nx_find_apid(NEX3_BOARD->key_power_ppid);
 	uint16_t agpio1 = nx_find_apid(NEX3_BOARD->key_gpio1_ppid);
 	uint16_t agpio6 = nx_find_apid(NEX3_BOARD->key_gpio_ppid);
-	int state[3] = {0, 0, 0};
+	int state[4] = {0, 0, 0, 0};
 	unsigned errors = 0;
 	(void)arg;
 	(void)result;
@@ -172,21 +172,26 @@ nx_keys_thread(void *arg, wait_result_t result)
 	    c1, g1m, g1v, g1p, g1e, c6, g6m, g6v, g6p, g6e);
 	uint32_t kpolls = 0;
 	for (;;) {
-		int now[3];
+		int now[4];
 		okp = nx_spmi_read(apon, NEX3_BOARD->key_pon_reg, &pon);
 		ok1 = nx_spmi_read(agpio1, NEX3_BOARD->key_gpio1_reg, &g1);
 		ok6 = nx_spmi_read(agpio6, NEX3_BOARD->key_gpio6_reg, &g6);
-		/* stage535: power is wired to PM8150 PON KPDPWR, NOT GPIO1!
-		 * Old iOS16 sweet_keys.c and shim read_keys both use PON 0x810
-		 * bit0=KPDPWR (idle value is 0x4, bit2 set).  Stage531-534
-		 * ignored pon and polled GPIO1 (0xc010), which is not the
-		 * power key -> power still dead.  Vol-up is GPIO6 (0xc510)
-		 * active low; vol-down is TLMM96 active low and/or PON RESIN
-		 * (0x810 bit1). */
-		now[0] = okp && ((pon & 1u) != 0);          /* power: PON KPDPWR bit0 */
-		now[1] = ok6 && !(g6 & 1u);                 /* vol up: PM8150 GPIO6 active low */
-		now[2] = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u) ||
-		         (okp && ((pon & 2u) != 0));        /* vol down: TLMM96 or PON RESIN bit1 */
+		/* stage541: NEX3 key wiring decoded from stage540 raw key log:
+		 *   physical power key: PON bit0 + bit1 (0x7), GPIO1 stays high
+		 *   Action/Jovi button: PON bit0 only (0x5), PM8150 GPIO1 active low
+		 *   vol-down:           TLMM GPIO96 active low only (PON bit1 is not
+		 *                       a separate volume-down key; it is asserted by
+		 *                       the physical power key)
+		 *   vol-up:             PM8150 GPIO6 active low
+		 * Stage535 treated PON bit0 alone as power and PON bit1 as vol-down,
+		 * so physical power emitted power+vol-down together while the custom
+		 * button emitted power alone. */
+		now[0] = okp && ((pon & 1u) != 0) &&
+		         (((pon & 2u) != 0) || (ok1 && (g1 & 1u))); /* physical power */
+		now[1] = ok6 && !(g6 & 1u);                  /* vol up */
+		now[2] = !(nx_rd(nx_north, NEX3_IO(NEX3_KEY_VOLDOWN)) & 1u); /* vol down */
+		now[3] = okp && ok1 && ((pon & 1u) != 0) && ((pon & 2u) == 0) &&
+		         !(g1 & 1u);                         /* custom/Action button */
 		if (!ok1 || !ok6) {
 			if ((errors++ % 250u) == 0) {
 				printf("NEX3 KEYS: read error g1-ok=%d g6-ok=%d arb=%#x\n",
@@ -195,8 +200,9 @@ nx_keys_thread(void *arg, wait_result_t result)
 		} else {
 			errors = 0;
 		}
-		for (int k = 0; k < 3; ++k) {
-			if ((k == 2 || (k == 0 ? okp : ok6)) && now[k] != state[k]) {
+		for (int k = 0; k < 4; ++k) {
+			bool valid = (k == 2) ? true : (k == 1) ? ok6 : (k == 3) ? (okp && ok1) : okp;
+			if (valid && now[k] != state[k]) {
 				state[k] = now[k];
 				printf("NEX3 KEYS: key=%d down=%d pon=%#x g1=%#x g6=%#x\n",
 				    k, state[k], pon, g1, g6);
@@ -204,8 +210,9 @@ nx_keys_thread(void *arg, wait_result_t result)
 			}
 		}
 		if ((++kpolls % 500u) == 0) {
-			printf("NEX3 KEYS: hb polls=%u pon=%#x/%d g1=%#x/%d g6=%#x/%d vd=%d state=%d%d%d\n",
-			    kpolls, pon, okp, g1, ok1, g6, ok6, vd, state[0], state[1], state[2]);
+			printf("NEX3 KEYS: hb polls=%u pon=%#x/%d g1=%#x/%d g6=%#x/%d vd=%d state=%d%d%d%d\n",
+			    kpolls, pon, okp, g1, ok1, g6, ok6, vd,
+			    state[0], state[1], state[2], state[3]);
 		}
 		nx_wait_ms(NEX3_BOARD->key_poll_ms);
 	}
