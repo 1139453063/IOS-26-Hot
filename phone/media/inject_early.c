@@ -343,7 +343,7 @@ static const struct early_insn_patch k_early_patch_03[] = {
 	{ 0x7b0e2a0, 0xd9410008, 0xf8410008 }, /* libc++.1.dylib +0x22a0 ldapur x8,[x0,#0x10] -> ldur */
 };
 
-static void
+static int
 early_patch_cache_file(const char *dir, const char *base, const char *shard,
     const struct early_insn_patch *tab, size_t n)
 {
@@ -355,7 +355,7 @@ early_patch_cache_file(const char *dir, const char *base, const char *shard,
 	fd = open(path, O_RDWR);
 	if (fd < 0) {
 		elog("sweet-early: cache patch open %s FAILED errno=%d\n", path, errno);
-		return;
+		return -1;
 	}
 	for (i = 0; i < n; i++) {
 		uint32_t cur = 0;
@@ -386,6 +386,7 @@ early_patch_cache_file(const char *dir, const char *base, const char *shard,
 	(void)fsync(fd);
 	(void)close(fd);
 	elog("sweet-early: cache patch %s: written=%d already=%d bad=%d\n", path, done, already, bad);
+	return 0;
 }
 
 static void
@@ -396,10 +397,12 @@ early_patch_dyld_lrcpc2(void)
 		"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/",
 	};
 	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-		early_patch_cache_file(dirs[i], "dyld_shared_cache_arm64e_x1", ".01",
-		    k_early_patch_01, sizeof(k_early_patch_01) / sizeof(k_early_patch_01[0]));
-		early_patch_cache_file(dirs[i], "dyld_shared_cache_arm64e_x1", ".03",
-		    k_early_patch_03, sizeof(k_early_patch_03) / sizeof(k_early_patch_03[0]));
+		if (early_patch_cache_file(dirs[i], "dyld_shared_cache_arm64e_x1", ".01",
+		    k_early_patch_01, sizeof(k_early_patch_01) / sizeof(k_early_patch_01[0])) == 0) {
+			early_patch_cache_file(dirs[i], "dyld_shared_cache_arm64e_x1", ".03",
+			    k_early_patch_03, sizeof(k_early_patch_03) / sizeof(k_early_patch_03[0]));
+			return;
+		}
 	}
 	elog("sweet-early: cache patch: no writable dyld cache under both root paths\n");
 }
