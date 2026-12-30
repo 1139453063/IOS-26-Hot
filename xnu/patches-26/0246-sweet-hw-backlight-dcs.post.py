@@ -149,6 +149,7 @@ sweet_dsi_set_brightness(uint32_t raw)
 			done = 1;
 			break;
 		}
+		delay(100);
 	}
 """
     if s.count(old3) != 1:
