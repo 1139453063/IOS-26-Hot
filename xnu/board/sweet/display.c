@@ -85,7 +85,10 @@ static struct {
 	vm_offset_t smmu;
 	uint32_t mdp_phys;
 	uint32_t smmu_phys;
+	uint32_t dsi_phys;
+	vm_offset_t dsi;
 	uint32_t panel_w, panel_h;
+	uint32_t bl_min, bl_max, bl_bytes, bl_msb;
 	uint32_t groups, banks, pgshift;
 	bool stream_found;
 	uint32_t group, bank, cbar;
@@ -121,6 +124,136 @@ dd_wr(vm_offset_t base, uint32_t off, uint32_t v)
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(base + off) = v;
 	__asm__ volatile("dsb osh" ::: "memory");
+}
+
+/* SM8150 DSI controller (dsi_ctrl_reg.h, 6G v2.x: DSI0 at 0xae94000). */
+#define DSI_HW_VERSION          0x000u
+#define DSI_CTRL                0x004u
+#define DSI_STATUS              0x008u
+#define DSI_COMMAND_MODE_DMA_CTRL 0x03cu
+#define DSI_DMA_CMD_OFFSET      0x048u
+#define DSI_DMA_CMD_LENGTH      0x04cu
+#define DSI_DMA_FIFO_CTRL       0x050u
+#define DSI_TRIG_CTRL           0x084u
+#define DSI_CMD_MODE_DMA_SW_TRIGGER 0x090u
+#define DSI_INT_CTRL            0x110u
+#define DSI_VERSION             0x1f4u
+
+static uint8_t dsi_dma_pkt[64] __attribute__((aligned(4096)));
+static uint32_t dsi_dma_pa;
+static int dsi_bl_calls;
+
+static void
+dsi_probe(void)
+{
+	if (dd.dsi == 0 && dd.dsi_phys != 0) {
+		dd.dsi = ml_io_map((vm_offset_t)dd.dsi_phys, 0x500);
+	}
+	if (dd.dsi == 0) {
+		printf("SWEET DSI: no controller mapped (phys=%#x)\n", dd.dsi_phys);
+		return;
+	}
+	printf("SWEET DSI: phys=%#x hw=%#x ctrl=%#x status=%#x ver=%#x int=%#x trig=%#x dma=%#x\n",
+	    dd.dsi_phys, dd_rd(dd.dsi, DSI_HW_VERSION), dd_rd(dd.dsi, DSI_CTRL),
+	    dd_rd(dd.dsi, DSI_STATUS), dd_rd(dd.dsi, DSI_VERSION),
+	    dd_rd(dd.dsi, DSI_INT_CTRL), dd_rd(dd.dsi, DSI_TRIG_CTRL),
+	    dd_rd(dd.dsi, DSI_COMMAND_MODE_DMA_CTRL));
+}
+
+/*
+ * Send DCS 0x51 (set brightness) to the panel through the DSI command DMA.
+ * Physical address is identity-mapped by the display SMMU context (0-4 GB),
+ * so kvtophys() of the packet page is a valid IOVA.  Board profile:
+ * panel-bl-{min,max,bytes,msb} in board.dts.  Returns 0 on DMA done.
+ */
+int
+sweet_dsi_set_brightness(uint32_t raw)
+{
+	uint32_t ctrl, status, len, i, intr;
+	uint64_t pa;
+	uint8_t *p = dsi_dma_pkt;
+
+	if (dd.dsi == 0) {
+		dsi_probe();
+	}
+	if (dd.dsi == 0) {
+		return -1;
+	}
+	ctrl = dd_rd(dd.dsi, DSI_CTRL);
+	if ((ctrl & 1u) == 0 || dd_rd(dd.dsi, DSI_VERSION) == 0xffffffffu) {
+		printf("SWEET DSI: controller not enabled (ctrl=%#x ver=%#x)\n",
+		    ctrl, dd_rd(dd.dsi, DSI_VERSION));
+		return -2;
+	}
+	if (dd.bl_min == 0 || dd.bl_max <= dd.bl_min) {
+		dd.bl_min = 6;
+		dd.bl_max = 2047;
+		dd.bl_bytes = 2;
+		dd.bl_msb = 1;
+	}
+	if (raw < dd.bl_min) raw = dd.bl_min;
+	if (raw > dd.bl_max) raw = dd.bl_max;
+
+	memset(p, 0xff, sizeof(dsi_dma_pkt));
+	if (dd.bl_bytes == 1) {
+		p[0] = 2; p[1] = 0; p[2] = 0x39; p[3] = 0xc0;
+		p[4] = 0x51; p[5] = (uint8_t)raw; p[6] = 0xff; p[7] = 0xff;
+		len = 8;
+	} else {
+		p[0] = 3; p[1] = 0; p[2] = 0x39; p[3] = 0xc0;
+		p[4] = 0x51;
+		p[5] = dd.bl_msb ? (uint8_t)(raw >> 8) : (uint8_t)raw;
+		p[6] = dd.bl_msb ? (uint8_t)raw : (uint8_t)(raw >> 8);
+		p[7] = 0xff;
+		len = 8;
+	}
+	clean_dcache64((addr64_t)(uintptr_t)dsi_dma_pkt, 64, FALSE);
+	pa = kvtophys((vm_offset_t)(uintptr_t)dsi_dma_pkt);
+	if (pa == 0 || pa >= 0x100000000ULL) {
+		printf("SWEET DSI: packet PA %#llx unusable\n", (unsigned long long)pa);
+		return -3;
+	}
+	dsi_dma_pa = (uint32_t)pa;
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	for (i = 0; i < 100; i++) {
+		status = dd_rd(dd.dsi, DSI_STATUS);
+		if ((status & (1u << 2)) == 0) {
+			break;
+		}
+		delay(50);
+	}
+	/* embedded command-DMA from memory, HS (not LPM), single master */
+	uint32_t dma = dd_rd(dd.dsi, DSI_COMMAND_MODE_DMA_CTRL);
+	dma &= ~((1u << 29) | (1u << 24) | (1u << 26) | (1u << 31));
+	dma |= (1u << 28) | (1u << 30);
+	dd_wr(dd.dsi, DSI_COMMAND_MODE_DMA_CTRL, dma);
+	uint32_t ff = dd_rd(dd.dsi, DSI_DMA_FIFO_CTRL);
+	dd_wr(dd.dsi, DSI_DMA_FIFO_CTRL, ff | (1u << 20) | (1u << 16));
+	dd_wr(dd.dsi, DSI_TRIG_CTRL, dd_rd(dd.dsi, DSI_TRIG_CTRL) | (1u << 12));
+	intr = dd_rd(dd.dsi, DSI_INT_CTRL);
+	dd_wr(dd.dsi, DSI_INT_CTRL, intr | 1u);          /* clear DMA_DONE */
+	dd_wr(dd.dsi, DSI_DMA_CMD_OFFSET, dsi_dma_pa);
+	dd_wr(dd.dsi, DSI_DMA_CMD_LENGTH, len);
+	__asm__ volatile("dsb sy" ::: "memory");
+	dd_wr(dd.dsi, DSI_CMD_MODE_DMA_SW_TRIGGER, 1u);
+
+	int done = 0;
+	for (i = 0; i < 50; i++) {
+		if (dd_rd(dd.dsi, DSI_INT_CTRL) & 1u) {
+			done = 1;
+			break;
+		}
+		delay(100);
+	}
+	intr = dd_rd(dd.dsi, DSI_INT_CTRL);
+	status = dd_rd(dd.dsi, DSI_STATUS);
+	dd_wr(dd.dsi, DSI_INT_CTRL, intr | 1u);
+	if (dsi_bl_calls++ < 12 || !done) {
+		printf("SWEET DSI: bl raw=%u len=%u pa=%#x done=%d status=%#x int=%#x ctrl=%#x\n",
+		    raw, len, dsi_dma_pa, done, status, intr, dd_rd(dd.dsi, DSI_CTRL));
+	}
+	return done ? 0 : -4;
 }
 
 static void
@@ -280,8 +413,13 @@ sweet_display_init(void)
 	}
 	dd.mdp_phys = b->disp_mdp_phys;
 	dd.smmu_phys = b->disp_smmu_phys;
+	dd.dsi_phys = b->disp_dsi_phys;
 	dd.panel_w = b->disp_panel_w;
 	dd.panel_h = b->disp_panel_h;
+	dd.bl_min = b->disp_panel_bl_min;
+	dd.bl_max = b->disp_panel_bl_max;
+	dd.bl_bytes = b->disp_panel_bl_bytes;
+	dd.bl_msb = b->disp_panel_bl_msb;
 	dd.dim = 1;
 	PE_parse_boot_argn("sweetdd_dim", &dd.dim, sizeof(dd.dim));
 
@@ -299,6 +437,7 @@ sweet_display_init(void)
 	dd.mdp_ok = true;
 	dd_probe_mdp();
 	dd_probe_smmu();
+	dsi_probe();
 }
 
 static void

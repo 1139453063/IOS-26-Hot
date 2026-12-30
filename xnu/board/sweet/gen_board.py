@@ -21,7 +21,10 @@ FIELDS = [
     ("key_pon_reg", "key-pon-reg", "int"), ("key_gpio1_reg", "key-gpio1-reg", "int"),
     ("key_gpio6_reg", "key-gpio6-reg", "int"), ("key_poll_ms", "key-poll-ms", "int"),
     ("disp_mdp_phys", "mdp-phys", "int"), ("disp_smmu_phys", "smmu-phys", "int"),
+    ("disp_dsi_phys", "dsi-phys", "int"),
     ("disp_panel_w", "panel-w", "int"), ("disp_panel_h", "panel-h", "int"),
+    ("disp_panel_bl_min", "panel-bl-min", "int"), ("disp_panel_bl_max", "panel-bl-max", "int"),
+    ("disp_panel_bl_bytes", "panel-bl-bytes", "int"), ("disp_panel_bl_msb", "panel-bl-msb", "int"),
 ]
 
 def parse(path):

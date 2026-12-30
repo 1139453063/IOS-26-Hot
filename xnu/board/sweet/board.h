@@ -59,8 +59,13 @@ struct sweet_board {
 	/* soc.dtsi display { } + board.dts display { } */
 	uint32_t disp_mdp_phys;
 	uint32_t disp_smmu_phys;
+	uint32_t disp_dsi_phys;
 	uint32_t disp_panel_w;
 	uint32_t disp_panel_h;
+	uint32_t disp_panel_bl_min;
+	uint32_t disp_panel_bl_max;
+	uint32_t disp_panel_bl_bytes;
+	uint32_t disp_panel_bl_msb;
 };
 
 const struct sweet_board *sweet_board_get(void);

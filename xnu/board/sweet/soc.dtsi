@@ -20,5 +20,6 @@
 	display {
 		mdp-phys = <0x0ae00000>;
 		smmu-phys = <0x15000000>;
+		dsi-phys = <0x0ae94000>;
 	};
 };

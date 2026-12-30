@@ -42,5 +42,9 @@
 	display {
 		panel-w = <1080>;
 		panel-h = <2256>;
+		panel-bl-min = <6>;
+		panel-bl-max = <2047>;
+		panel-bl-bytes = <2>;
+		panel-bl-msb = <1>;
 	};
 };
