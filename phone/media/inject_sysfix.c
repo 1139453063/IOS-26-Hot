@@ -44,9 +44,11 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach_time.h>
 #include <netinet/in.h>
 #include <notify.h>
 #include <objc/message.h>
@@ -807,6 +809,391 @@ sb26_return_no(__unused id self, __unused SEL selector)
 	return NO;
 }
 
+/* ---- SpringBoard: ios-hyper backlight power, BLSH completion and idle timer ----
+ *
+ * Darwin 27's BLSHOSDisplayInterface asks for a display mode transition and waits
+ * for didCompleteTransitionToDisplayMode:withError:.  The sweet panel has no
+ * backlight driver to answer, so the BacklightServices watchdog kills SpringBoard
+ * and the screen stays black.  Complete the transition after its ramp, and drive
+ * the kernel's hw.backlight.power from the mode name (Off -> 0, Dim -> 2, else 1).
+ * Also drop the telephony manager's once-a-second idle-timer reset (CommCenter is
+ * absent), so Auto-Lock actually expires.  Port of ios-hyper inject_backlight.c.
+ */
+typedef void (*sbbl_transition_fn)(id, SEL, long long, double, id);
+typedef void (*sbbl_complete_fn)(id, SEL, long long, id);
+typedef CFStringRef (*sbbl_mode_name_fn)(long long);
+
+static sbbl_transition_fn sbbl_original_transition;
+static sbbl_mode_name_fn sbbl_mode_name;
+static SEL sbbl_complete_sel;
+static bool sbbl_mode_is_32;
+static bool sbbl_trace;
+static volatile long sbbl_transitions;
+static unsigned long sbbl_logs;
+
+static bool
+sbbl_types_of(Method m, char *out, size_t size)
+{
+	const char *t = method_getTypeEncoding(m);
+	size_t n = 0;
+
+	if (t == NULL) {
+		return false;
+	}
+	for (; *t != '\0' && n + 1 < size; t++) {
+		if (*t < '0' || *t > '9') {
+			out[n++] = *t;
+		}
+	}
+	out[n] = '\0';
+	return true;
+}
+
+static bool
+sbbl_is_integer(char c)
+{
+	return c == 'q' || c == 'Q' || c == 'i' || c == 'I';
+}
+
+static void
+sbbl_set_power(int power)
+{
+	(void)sysctlbyname("hw.backlight.power", NULL, NULL, &power, sizeof(power));
+}
+
+static int
+sbbl_power_for(long long mode)
+{
+	char name[64] = "";
+	CFStringRef text = sbbl_mode_name ? sbbl_mode_name(mode) : NULL;
+	int power = -1;
+
+	if (text != NULL && CFGetTypeID(text) == CFStringGetTypeID()) {
+		CFStringGetCString(text, name, sizeof(name), kCFStringEncodingUTF8);
+		power = strstr(name, "Off") != NULL ? 0 : strstr(name, "Dim") != NULL ? 2 : 1;
+	}
+	if (sbbl_trace && sbbl_logs++ < 200) {
+		say("hot: SpringBoard: display mode %lld (%s): panel %s\n", mode, name[0] ? name : "?",
+		    power == 0 ? "dark" : power == 2 ? "dimmed" : power == 1 ? "lit" : "left alone");
+	}
+	return power;
+}
+
+static struct {
+	id interface;
+	long long mode;
+	long number;
+} sbbl_pending;
+static long sbbl_begun;
+
+static void
+sbbl_complete(id interface, long long mode)
+{
+	((sbbl_complete_fn)objc_msgSend)(interface, sbbl_complete_sel, mode, nil);
+	CFRelease((CFTypeRef)interface);
+}
+
+static void
+sbbl_complete_pending(void)
+{
+	id interface = sbbl_pending.interface;
+
+	if (sbbl_pending.number == 0) {
+		return;
+	}
+	sbbl_pending.number = 0;
+	sbbl_pending.interface = nil;
+	sbbl_complete(interface, sbbl_pending.mode);
+}
+
+static void
+sbbl_transition(id self, SEL selector, long long mode, double duration, id curve_changed)
+{
+	int power;
+	long mine;
+
+	if (sbbl_mode_is_32) {
+		mode = (int)mode;
+	}
+	power = sbbl_power_for(mode);
+	mine = __atomic_add_fetch(&sbbl_transitions, 1, __ATOMIC_SEQ_CST);
+	if (power > 0) {
+		sbbl_set_power(power);
+	}
+	sbbl_original_transition(self, selector, mode, duration, curve_changed);
+	CFRetain((CFTypeRef)self);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (mine < sbbl_begun) {
+			sbbl_complete(self, mode);
+			return;
+		}
+		sbbl_begun = mine;
+		sbbl_complete_pending();
+		sbbl_pending.interface = self;
+		sbbl_pending.mode = mode;
+		sbbl_pending.number = mine;
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * 1e9)),
+	    dispatch_get_main_queue(), ^{
+		if (sbbl_pending.number != mine) {
+			return;
+		}
+		if (power == 0 && __atomic_load_n(&sbbl_transitions, __ATOMIC_SEQ_CST) == mine) {
+			sbbl_set_power(0);
+		}
+		sbbl_complete_pending();
+	});
+}
+
+static void
+sbbl_try_mode_name(void)
+{
+	static const char *const names[] = {
+		"NSStringFromBLSBacklightDisplayMode", "NSStringFromBLSDisplayMode",
+		"NSStringFromBLSHDisplayMode", "BLSBacklightDisplayModeDescription",
+	};
+	unsigned i;
+
+	if (sbbl_mode_name != NULL) {
+		return;
+	}
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		sbbl_mode_name = (sbbl_mode_name_fn)dlsym(RTLD_DEFAULT, names[i]);
+		if (sbbl_mode_name != NULL) {
+			say("hot: SpringBoard: display mode names from %s\n", names[i]);
+			return;
+		}
+	}
+}
+
+static void
+sbbl_try_display(void)
+{
+	static bool hooked;
+	Class interface;
+	SEL transition_sel;
+	Method m, done;
+	char types[32] = "?", done_types[32] = "?";
+
+	if (hooked) {
+		return;
+	}
+	sbbl_try_mode_name();
+	interface = objc_getClass("BLSHOSDisplayInterface");
+	transition_sel = sel_registerName("transitionToDisplayMode:withDuration:didChangeAlwaysOnBrightnessCurve:");
+	m = interface ? class_getInstanceMethod(interface, transition_sel) : NULL;
+	sbbl_complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
+	done = interface ? class_getInstanceMethod(interface, sbbl_complete_sel) : NULL;
+	if (m == NULL || done == NULL) {
+		return;
+	}
+	if (!sbbl_types_of(m, types, sizeof(types)) || !sbbl_types_of(done, done_types, sizeof(done_types)) ||
+	    strcmp(types + 4, "d@?") != 0 || strncmp(types, "v@:", 3) != 0 || !sbbl_is_integer(types[3]) ||
+	    strlen(done_types) != 5 || strncmp(done_types, "v@:", 3) != 0 ||
+	    !sbbl_is_integer(done_types[3]) || done_types[4] != '@') {
+		say("hot: SpringBoard: BLSH display methods %s / %s; left alone\n", types, done_types);
+		hooked = true;
+		return;
+	}
+	sbbl_mode_is_32 = types[3] == 'i' || types[3] == 'I';
+	sbbl_original_transition = (sbbl_transition_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)sbbl_transition);
+	hooked = true;
+	say("hot: SpringBoard: BLSH display transitions complete (%s); hw.backlight.power follows mode\n", types);
+}
+
+/* ---- SpringBoard: idle timer resets from the absent telephony manager -------- */
+
+static unsigned sbbl_telephony_depth;
+static id sbbl_telephony;
+static unsigned sbbl_passed, sbbl_dropped;
+static bool sbbl_update_hooked, sbbl_reset_reason_hooked, sbbl_reset_source_hooked;
+static bool sbbl_reset_ideal_hooked, sbbl_expire_hooked, sbbl_idle_log_started;
+static void (*sbbl_orig_update)(id, SEL);
+static void (*sbbl_orig_reset_reason)(id, SEL, id);
+static void (*sbbl_orig_reset_source)(id, SEL, id, id);
+static void (*sbbl_orig_reset_ideal)(id, SEL, double, id);
+static void (*sbbl_orig_expire)(id, SEL, id);
+
+static bool
+sbbl_call_exists(id manager)
+{
+	SEL count = sel_registerName("callCount"), in = sel_registerName("incomingCallExists"),
+	    out = sel_registerName("outgoingCallExists");
+
+	if (manager == nil) {
+		return true;
+	}
+	if (class_respondsToSelector(object_getClass(manager), count) &&
+	    ((unsigned long long (*)(id, SEL))objc_msgSend)(manager, count) > 0) {
+		return true;
+	}
+	if (class_respondsToSelector(object_getClass(manager), in) &&
+	    ((bool (*)(id, SEL))objc_msgSend)(manager, in)) {
+		return true;
+	}
+	if (class_respondsToSelector(object_getClass(manager), out) &&
+	    ((bool (*)(id, SEL))objc_msgSend)(manager, out)) {
+		return true;
+	}
+	return false;
+}
+
+static void
+sbbl_say_reason(const char *what, id reason)
+{
+	char line[300], text[160] = "?";
+	CFStringRef d = reason != nil ? CFCopyDescription((CFTypeRef)reason) : NULL;
+
+	if (d != NULL) {
+		CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+		CFRelease(d);
+	}
+	snprintf(line, sizeof(line), "hot: SpringBoard: idle timer %s (reason %s)\n", what, text);
+	say("%s", line);
+}
+
+static bool
+sbbl_reset_allowed(id reason)
+{
+	if (sbbl_telephony_depth > 0 && pthread_main_np() && !sbbl_call_exists(sbbl_telephony)) {
+		if (sbbl_dropped++ < 3) {
+			sbbl_say_reason("reset from telephony refresh DROPPED (no call)", reason);
+		}
+		return false;
+	}
+	if (sbbl_passed++ < 8) {
+		sbbl_say_reason("reset passed", reason);
+	}
+	return true;
+}
+
+static void
+sbbl_my_update(id self, SEL _cmd)
+{
+	sbbl_telephony = self;
+	sbbl_telephony_depth++;
+	sbbl_orig_update(self, _cmd);
+	sbbl_telephony_depth--;
+}
+
+static void
+sbbl_my_reset_reason(id self, SEL _cmd, id reason)
+{
+	if (sbbl_reset_allowed(reason)) {
+		sbbl_orig_reset_reason(self, _cmd, reason);
+	}
+}
+
+static void
+sbbl_my_reset_source(id self, SEL _cmd, id source, id reason)
+{
+	if (sbbl_reset_allowed(reason)) {
+		sbbl_orig_reset_source(self, _cmd, source, reason);
+	}
+}
+
+static void
+sbbl_my_reset_ideal(id self, SEL _cmd, double at_least, id reason)
+{
+	if (sbbl_reset_allowed(reason)) {
+		sbbl_orig_reset_ideal(self, _cmd, at_least, reason);
+	}
+}
+
+static void
+sbbl_my_expire(id self, SEL _cmd, id timer)
+{
+	say("hot: SpringBoard: idle timer ran out: Auto-Lock\n");
+	sbbl_orig_expire(self, _cmd, timer);
+}
+
+static bool
+sbbl_hook_typed(const char *cls_name, const char *name, const char *want, IMP mine, IMP *orig)
+{
+	Class c = objc_getClass(cls_name);
+	Method m = c ? class_getInstanceMethod(c, sel_registerName(name)) : NULL;
+	char types[48] = "?";
+
+	if (m == NULL || !sbbl_types_of(m, types, sizeof(types)) || strcmp(types, want) != 0) {
+		return false;
+	}
+	*orig = method_getImplementation(m);
+	method_setImplementation(m, mine);
+	return true;
+}
+
+static void
+sbbl_try_idle_hooks(void)
+{
+	if (!sbbl_update_hooked &&
+	    sbbl_hook_typed("SBTelephonyManager", "updateSpringBoard", "v@:", (IMP)sbbl_my_update, (IMP *)&sbbl_orig_update)) {
+		sbbl_update_hooked = true;
+		say("hot: SpringBoard: SBTelephonyManager updateSpringBoard hooked\n");
+	}
+	if (!sbbl_reset_reason_hooked &&
+	    sbbl_hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerForReason:", "v@:@",
+	    (IMP)sbbl_my_reset_reason, (IMP *)&sbbl_orig_reset_reason)) {
+		sbbl_reset_reason_hooked = true;
+	}
+	if (!sbbl_reset_source_hooked &&
+	    sbbl_hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerIfNonConsecutiveSource:forReason:", "v@:@@",
+	    (IMP)sbbl_my_reset_source, (IMP *)&sbbl_orig_reset_source)) {
+		sbbl_reset_source_hooked = true;
+	}
+	if (!sbbl_reset_ideal_hooked &&
+	    sbbl_hook_typed("SBIdleTimerGlobalCoordinator", "resetIdleTimerIfCurrentIdealDurationAtLeast:forReason:", "v@:d@",
+	    (IMP)sbbl_my_reset_ideal, (IMP *)&sbbl_orig_reset_ideal)) {
+		sbbl_reset_ideal_hooked = true;
+	}
+	if (!sbbl_expire_hooked &&
+	    sbbl_hook_typed("SBIdleTimerPolicyAggregator", "idleTimerDidExpire:", "v@:@",
+	    (IMP)sbbl_my_expire, (IMP *)&sbbl_orig_expire)) {
+		sbbl_expire_hooked = true;
+	}
+	if (sbbl_update_hooked && !sbbl_idle_log_started) {
+		dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+		sbbl_idle_log_started = true;
+		say("hot: SpringBoard: idle timer resets from telephony refresh dropped while no call\n");
+		if (t != NULL) {
+			dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), 60 * NSEC_PER_SEC, NSEC_PER_SEC);
+			dispatch_source_set_event_handler(t, ^{
+				static unsigned minutes;
+				if (minutes++ < 30) {
+					say("hot: SpringBoard: idle timer resets: %u passed, %u dropped (telephony)\n",
+					    sbbl_passed, sbbl_dropped);
+				}
+			});
+			dispatch_resume(t);
+		}
+	}
+}
+
+static void
+sbbl_trace_init(void)
+{
+	static bool read;
+	char arguments[1024];
+	size_t size = sizeof(arguments);
+
+	if (read) {
+		return;
+	}
+	read = true;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		arguments[sizeof(arguments) - 1] = '\0';
+		sbbl_trace = strstr(arguments, "bl_trace=1") != NULL;
+	}
+}
+
+static void
+sbbl_init(void)
+{
+	sbbl_trace_init();
+	sbbl_try_display();
+	sbbl_try_idle_hooks();
+}
+
 static bool sb_xb_hooked;
 static bool sb_mc_hooked;
 static bool sb_rc_hooked;
@@ -818,6 +1205,7 @@ sb_image_added(__unused const struct mach_header *header, __unused intptr_t slid
 	Method method;
 
 	hot_try_hook_backdrop_layer("SpringBoard");
+	sbbl_init();
 
 	if (!sb_xb_hooked &&
 	    (cls = objc_getClass("XBApplicationSnapshotManifestImpl")) != NULL) {
@@ -1645,6 +2033,10 @@ hot_sysfix_init(void)
 		_dyld_register_func_for_add_image(sb_image_added);
 		sb_image_added(NULL, 0);
 		sb_start_ringer_unmute();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), ^{ sbbl_init(); });
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), ^{ sbbl_init(); });
 	} else if (strcmp(name, "akd") == 0) {
 		_dyld_register_func_for_add_image(akd_image_added);
 		akd_image_added(NULL, 0);

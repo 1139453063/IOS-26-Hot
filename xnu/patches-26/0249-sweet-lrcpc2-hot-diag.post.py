@@ -87,6 +87,12 @@ tail = '''		printf("\\n");
 pos = s.find(tail, idx)
 if pos < 0:
     raise SystemExit("0249: summary tail not found")
+# insert INSIDE the else-if block (where sums[] is declared), not after its closing brace
+endpos = s.find('\t}\n}\n', pos)
+if endpos < 0:
+    raise SystemExit("0249: summary brace not found")
+# insert before the inner brace, where sums[] is in scope
+pos = endpos
 ins = '''		{
 			extern uint64_t sweet_emu_lr_hot_total_probe(void);
 		}
@@ -105,7 +111,6 @@ ins = '''		if (sums[SWEET_EMU_LRCPC2] >= sweet_lr_hot_print_at) {
 			}
 		}
 '''
-# insert before the final closing brace of summary: locate pos+len(tail)-4? tail ends "\t}\n}\n": insert before last "}\n"
-s = s[:pos+len(tail)-2] + ins + s[pos+len(tail)-2:]
+s = s[:pos] + ins + s[pos:]
 p.write_text(s)
 print("0249: LRCPC2 hot site diagnostic added")
