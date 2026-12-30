@@ -2099,15 +2099,23 @@ lr_inproc_patch_image(const struct mach_header *mh, intptr_t slide)
 			continue;
 		}
 		kr = vm_protect(mach_task_self(), page, (vm_size_t)ps, FALSE,
-		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
 		if (kr != KERN_SUCCESS) {
-			auth_logf("lrcpc inproc %s+%#x vm_protect failed kr=%d",
+			auth_logf("lrcpc inproc %s+%#x vm_protect RWX failed kr=%d",
 			    name, tab[i].off, (int)kr);
 			failed++;
 			continue;
 		}
 		*wp = tab[i].neww;
 		lr_flush_icache((void *)a, 4);
+		kr = vm_protect(mach_task_self(), page, (vm_size_t)ps, FALSE,
+		    VM_PROT_READ | VM_PROT_EXECUTE);
+		if (kr != KERN_SUCCESS) {
+			auth_logf("lrcpc inproc %s+%#x vm_protect RX restore failed kr=%d",
+			    name, tab[i].off, (int)kr);
+			failed++;
+			continue;
+		}
 		patched++;
 	}
 	auth_logf("lrcpc inproc %s: patched=%u failed=%u", name, patched, failed);
