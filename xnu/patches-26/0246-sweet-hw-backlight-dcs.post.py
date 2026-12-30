@@ -11,7 +11,7 @@ Boot-arg "sweetblhw=0" forces the software path (for A/B comparison).
 """
 from pathlib import Path
 
-p = Path("osfmk/console/SweetFramebuffer.cpp")
+p = Path("iokit/Kernel/arm/SweetFramebuffer.cpp")
 s = p.read_text()
 if "0246 sweet_bl_hw" in s:
     print("0246: already applied")
@@ -102,7 +102,7 @@ s = s.replace(old_log, new_log, 1)
 p.write_text(s)
 
 # board/display.c: coalesce repeated DBV values so CoreBrightness ramps do not flood DSI.
-p = Path("xnu/board/sweet/display.c")
+p = Path("bsd/dev/board/sweet/display.c")
 s = p.read_text()
 if "0246 dcs_last_raw" in s:
     print("0246: board display already changed")
