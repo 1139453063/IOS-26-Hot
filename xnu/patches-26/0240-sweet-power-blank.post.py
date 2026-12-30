@@ -29,39 +29,30 @@ new_fade = """	if (fb->fPowerOff) {
 assert s.count(old_fade) == 1, s.count(old_fade)
 s = s.replace(old_fade, new_fade, 1)
 
-old_pwr = """			if (off != fFB->fPowerOff) {
-				fFB->fPowerOff = off;
-				fFB->fFadeStep = 0;
-				if (!off && fFB->fHasSwap) {
-					memcpy(fFB->fPending, fFB->fLastRec, SWEET_FB_SWAP_REC_SIZE);
-				}
-				fFB->fDirty = true;	/* on: redraw the latest frame */
-			}
-			IOLockUnlock(fFB->fLock);
-			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+start = s.index("\t\t\tif (off != fFB->fPowerOff) {")
+end = s.index("IOLog(\"SWEET FB: display %s", start)
+end = s.index("\n", end) + 1
+new_pwr = """\t\t\tbool blank = false;
+\t\t\tif (off != fFB->fPowerOff) {
+\t\t\t\tfFB->fPowerOff = off;
+\t\t\t\tfFB->fFadeStep = 0;
+\t\t\t\tif (!off && fFB->fHasSwap) {
+\t\t\t\t\tmemcpy(fFB->fPending, fFB->fLastRec, SWEET_FB_SWAP_REC_SIZE);
+\t\t\t\t}
+\t\t\t\tfFB->fDirty = true;\t/* on: redraw the latest frame */
+\t\t\t\tblank = off;
+\t\t\t}
+\t\t\tIOLockUnlock(fFB->fLock);
+\t\t\tif (blank) {
+\t\t\t\tIOLockLock(fFB->fPresentLock);
+\t\t\t\tif (fFB->fPixels) {
+\t\t\t\t\tbzero((void *)fFB->fPixels, (size_t)fFB->fRowBytes * fFB->fHeight);
+\t\t\t\t}
+\t\t\t\tsweet_display_off();
+\t\t\t\tIOLockUnlock(fFB->fPresentLock);
+\t\t\t}
+\t\t\tIOLog(\"SWEET FB: display %s\\n\", off ? \"off\" : \"on\");
 """
-new_pwr = """			bool blank = false;
-			if (off != fFB->fPowerOff) {
-				fFB->fPowerOff = off;
-				fFB->fFadeStep = 0;
-				if (!off && fFB->fHasSwap) {
-					memcpy(fFB->fPending, fFB->fLastRec, SWEET_FB_SWAP_REC_SIZE);
-				}
-				fFB->fDirty = true;	/* on: redraw the latest frame */
-				blank = off;
-			}
-			IOLockUnlock(fFB->fLock);
-			if (blank) {
-				IOLockLock(fFB->fPresentLock);
-				if (fFB->fPixels) {
-					bzero((void *)fFB->fPixels, (size_t)fFB->fRowBytes * fFB->fHeight);
-				}
-				sweet_display_off();
-				IOLockUnlock(fFB->fPresentLock);
-			}
-			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
-"""
-assert s.count(old_pwr) == 1, s.count(old_pwr)
-s = s.replace(old_pwr, new_pwr, 1)
+s = s[:start] + new_pwr + s[end:]
 p.write_text(s)
 print("0240: SweetFramebuffer power blank patched")
