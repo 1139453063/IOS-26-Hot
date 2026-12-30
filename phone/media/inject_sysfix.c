@@ -2028,6 +2028,23 @@ static const struct lr_inproc_patch k_lr_libcxx[] = {
 };
 
 static void
+lr_flush_icache(void *p, size_t len)
+{
+	uintptr_t start = (uintptr_t)p & ~(uintptr_t)15;
+	uintptr_t end = ((uintptr_t)p + len + 15) & ~(uintptr_t)15;
+
+	for (uintptr_t a = start; a < end; a += 16) {
+		__asm__ volatile("dc cvau, %0" :: "r"(a));
+	}
+	__asm__ volatile("dsb ish" ::: "memory");
+	for (uintptr_t a = start; a < end; a += 16) {
+		__asm__ volatile("ic ivau, %0" :: "r"(a));
+	}
+	__asm__ volatile("dsb ish" ::: "memory");
+	__asm__ volatile("isb" ::: "memory");
+}
+
+static void
 lr_inproc_patch_image(const struct mach_header *mh, intptr_t slide)
 {
 	const struct lr_inproc_patch *tab = NULL;
@@ -2090,7 +2107,7 @@ lr_inproc_patch_image(const struct mach_header *mh, intptr_t slide)
 			continue;
 		}
 		*wp = tab[i].neww;
-		__builtin___clear_cache((char *)a, (char *)(a + 4));
+		lr_flush_icache((void *)a, 4);
 		patched++;
 	}
 	auth_logf("lrcpc inproc %s: patched=%u failed=%u", name, patched, failed);
